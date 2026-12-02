@@ -43,36 +43,69 @@ function rawCaptureKey(url, template, epoch = 0) {
   return captureKey(url, queryTemplate, epoch);
 }
 
+function isRawCaptureComplete(value) {
+  const snapshot = value?.page_snapshot;
+  return Boolean(
+    !value?.accessIssue &&
+    !snapshot?.login_required &&
+    (snapshot?.raw_capture_complete ?? snapshot?.capture_complete)
+  );
+}
+
 class TaskCaptureCache {
   constructor() {
     this.entries = new Map();
+    this.scopedResults = new Map();
     this.hits = 0;
   }
-  async getOrCollect(key, collect) {
-    if (this.entries.has(key)) {
+  async getOrCollect(key, collect, scope = key) {
+    const existing = this.entries.get(key);
+    if (existing) {
+      const shared = await existing.promise;
+      if (
+        existing.scope === scope ||
+        isRawCaptureComplete(shared) ||
+        shared.accessIssue ||
+        shared.page_snapshot?.login_required
+      ) {
+        this.hits += 1;
+        return structuredClone(shared);
+      }
+      // A different room rule must collect its own missing plans. Wait for the
+      // first result before starting another capture in case it covers both.
+      return this.getOrCollect(key, collect, scope);
+    }
+    const scoped = this.scopedResults.get(key)?.get(scope);
+    if (scoped) {
       this.hits += 1;
-      return structuredClone(await this.entries.get(key));
+      return structuredClone(scoped);
     }
     const promise = Promise.resolve().then(collect);
-    this.entries.set(key, promise);
+    const entry = { scope, promise };
+    this.entries.set(key, entry);
     try {
       const value = await promise;
-      if (
-        !value.page_snapshot?.capture_complete ||
-        value.page_snapshot?.login_required ||
-        value.accessIssue
-      ) {
+      if (this.entries.get(key) === entry && !isRawCaptureComplete(value)) {
         this.entries.delete(key);
+        if (
+          value.page_snapshot?.capture_complete &&
+          !value.page_snapshot.login_required &&
+          !value.accessIssue
+        ) {
+          if (!this.scopedResults.has(key)) this.scopedResults.set(key, new Map());
+          this.scopedResults.get(key).set(scope, value);
+        }
       }
       return structuredClone(value);
     } catch (error) {
-      this.entries.delete(key);
+      if (this.entries.get(key) === entry) this.entries.delete(key);
       throw error;
     }
   }
   clear() {
     this.entries.clear();
+    this.scopedResults.clear();
   }
 }
 
-module.exports = { TaskCaptureCache, captureKey, rawCaptureKey };
+module.exports = { TaskCaptureCache, captureKey, rawCaptureKey, isRawCaptureComplete };

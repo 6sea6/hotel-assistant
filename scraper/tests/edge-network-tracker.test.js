@@ -173,3 +173,32 @@ test('reused tabs retain only the navigated document’s prices while access res
   tracker.detach();
   detachGuard();
 });
+
+test('a denied response with an unwritable pause state does not throw out of the socket listener', async (t) => {
+  const { attachCtripCdpGuard } = require('../src/scraper/ctrip-cdp-guard');
+  const { CtripAccessController } = require('../src/ctrip-access-controller');
+  const connection = createMockConnection();
+  const controller = new CtripAccessController();
+  controller.persist = () => {
+    throw new Error('disk full');
+  };
+  t.after(attachCtripCdpGuard(connection, 'worker', controller));
+  let delivered = 0;
+  t.after(connection.addListener(() => delivered++));
+  connection.emit({
+    sessionId: 'worker',
+    method: 'Network.responseReceived',
+    params: {
+      requestId: 'document',
+      type: 'Document',
+      response: { url: 'https://hotels.ctrip.com/', status: 403 }
+    }
+  });
+  assert.equal(delivered, 1);
+  await assert.rejects(connection.send('Page.navigate', {}, 'worker'), (error) => {
+    assert.equal(error.code, 'CTRIP_ACCESS_PAUSED');
+    assert.equal(error.accessIssue.kind, 'access_denied');
+    assert.equal(error.accessIssue.stateSaveFailed, true);
+    return true;
+  });
+});

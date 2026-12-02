@@ -1,3 +1,5 @@
+const { PARTIAL_ROOM_HEADING } = require('./room-card-layout');
+
 function createEdgeDomExtractBrowserHelpers() {
   const roomPattern =
     /(家庭房|家庭间|双床房|双床间|大床房|大床间|三人间|三人房|三床房|套房|单人间|标准间|高级房|高级间|豪华房|豪华间|商务房|商务间|景观房|景观间|亲子房|亲子间|影音房|影音间|电竞房|电竞间|榻榻米房|榻榻米间|棋牌房|棋牌间)/;
@@ -294,7 +296,7 @@ module.exports = {
   createEdgeDomExtractLightweightBrowserHelpers
 };
 
-function collectVisibleSalePlanRows(targetKeys = []) {
+function collectVisibleSalePlanRows(targetKeys = [], partialHeading = PARTIAL_ROOM_HEADING) {
   const visible = (element) => {
     const rect = element.getBoundingClientRect();
     const style = window.getComputedStyle(element);
@@ -311,19 +313,20 @@ function collectVisibleSalePlanRows(targetKeys = []) {
     (element) => visible(element) && !element.closest('[role="dialog"], [aria-modal="true"]')
   );
   if (!root) return { saleRows: [], scope: 'main_room_list_missing' };
-  const markers = Array.from(root.querySelectorAll('div, span, p, h2, h3, [role="heading"]'))
-    .slice(0, 600)
-    .filter(
-      (element) =>
-        visible(element) &&
-        /^以下房间可满足您的部分要求[:：]?$/.test((element.innerText || '').trim())
-    );
+  const markers = Array.from(
+    root.querySelectorAll('div, span, p, h2, h3, h4, [role="heading"], button, [role="button"], a')
+  ).filter(
+    (element) =>
+      partialHeading.test((element.innerText || '').trim()) &&
+      visible(element) &&
+      !element.closest?.('[role="dialog"], [aria-modal="true"]')
+  );
   const saleRows = [];
   let unsupportedKeyCount = 0;
   const rows = Array.from(root.querySelectorAll('[data-saleroom-key]')).slice(0, 160);
-  const readPrice = (row, label) => {
-    const values = Array.from(row.querySelectorAll('[aria-label]'))
-      .filter((element) => visible(element) && element.getAttribute('aria-label').startsWith(label))
+  const readPrice = (labelledElements, label) => {
+    const values = labelledElements
+      .filter((element) => element.getAttribute('aria-label').startsWith(label))
       .map((element) => {
         const text = element.getAttribute('aria-label') + ' ' + (element.innerText || '');
         const match = text.match(/(?:¥|￥)\s*([\d,]+(?:\.\d+)?)/) || text.match(/(\d+(?:\.\d+)?)/);
@@ -335,6 +338,8 @@ function collectVisibleSalePlanRows(targetKeys = []) {
   };
   for (const row of rows) {
     if (!visible(row) || row.closest('[role="dialog"], [aria-modal="true"]')) continue;
+    // A wrapper containing other sale rows cannot attest one plan's price or capacity.
+    if (row.querySelector?.('[data-saleroom-key]')) continue;
     const saleRoomKey = row.getAttribute('data-saleroom-key');
     if (!/^\d+$/.test(String(saleRoomKey))) {
       unsupportedKeyCount += 1;
@@ -343,18 +348,30 @@ function collectVisibleSalePlanRows(targetKeys = []) {
     if (targetKeys.length && !targetKeys.includes(saleRoomKey)) continue;
     const text = (row.innerText || '').slice(0, 1800);
     const icons = Array.from(row.querySelectorAll('[class~="ic-adult"]')).filter(visible).length;
-    const occupancyLabel = text.match(/(\d+)人入住/);
+    const labelledElements = Array.from(row.querySelectorAll('[aria-label]')).filter(visible);
+    const counts = new Set();
+    for (const label of [
+      text,
+      row.getAttribute('aria-label'),
+      ...labelledElements.map((el) => el.getAttribute('aria-label'))
+    ]) {
+      const pattern =
+        /最多\s*([1-9]\d*)\s*位(?:成人|客人|宾客)?(?=\s|$|[，,。；;、])|([1-9]\d*)\s*人\s*入住/g;
+      for (const match of (label || '').matchAll(pattern)) counts.add(Number(match[1] || match[2]));
+    }
+    const [declaredOccupancy] = counts;
     const afterPartialMarker = markers.some((marker) =>
       Boolean(marker.compareDocumentPosition(row) & 4)
     );
     saleRows.push({
       saleRoomKey,
       displayText: text,
-      current: readPrice(row, 'Current price'),
-      original: readPrice(row, 'Original price'),
+      current: readPrice(labelledElements, 'Current price'),
+      original: readPrice(labelledElements, 'Original price'),
       basis: /(?:^|\s)均(?:\s|$)|每晚均价/.test(text) ? 'nightly_average' : 'display_unknown',
       adultIcons: icons || null,
-      occupancy: occupancyLabel ? Number(occupancyLabel[1]) : icons || null,
+      occupancy: counts.size > 1 ? null : declaredOccupancy || icons || null,
+      ...(counts.size > 1 ? { occupancyClaims: [...counts] } : {}),
       matchStatus: markers.length ? (afterPartialMarker ? 'partial' : 'full') : 'unknown',
       breakfast: (text.match(/无早餐|\d+份早餐|含早餐/) || [])[0] || '',
       payment: (text.match(/在线付|到店付(?:需担保)?/) || [])[0] || '',
@@ -379,6 +396,8 @@ function buildSalePlanVerificationExpression(targetKeys = []) {
         .filter((key) => /^\d+$/.test(key))
         .slice(0, 12)
     ) +
+    ', ' +
+    PARTIAL_ROOM_HEADING +
     ')'
   );
 }

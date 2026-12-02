@@ -194,7 +194,7 @@ test('complete room data requires every sale reference, no pagination and no ris
       roomCount: 2,
       roomList: [{ key: 'p', subRoomList: [{ skey: 'a' }, { skey: 'b' }] }],
       saleRoomMap: { a: { price: 200 }, b: { price: 100 } },
-      physicRoomMap: { p: {} }
+      physicRoomMap: { p: { name: '双床房' } }
     }
   };
   assert.equal(isCompleteRoomPayload(payload), true);
@@ -207,6 +207,127 @@ test('complete room data requires every sale reference, no pagination and no ris
     assert.equal(isCompleteRoomPayload({ data: { ...payload.data, ...patch } }), false);
   }
   assert.equal(isCompleteRoomPayload({ roomName: 'priced room', price: 100 }), false);
+});
+
+test('partial target captures are reused only by the same room rule', async () => {
+  const cache = new TaskCaptureCache();
+  const calls = [];
+  function collect(rule, raw) {
+    return async () => {
+      calls.push(rule);
+      return { rule, page_snapshot: { capture_complete: true, raw_capture_complete: raw } };
+    };
+  }
+  const results = await Promise.all([
+    cache.getOrCollect('hotel', collect('twin', false), 'twin'),
+    cache.getOrCollect('hotel', collect('family', false), 'family'),
+    cache.getOrCollect('hotel', collect('family', false), 'family')
+  ]);
+  assert.deepEqual(
+    results.map((r) => r.rule),
+    ['twin', 'family', 'family']
+  );
+  assert.deepEqual(calls, ['twin', 'family']);
+  assert.equal(
+    (await cache.getOrCollect('hotel', collect('unexpected', false), 'twin')).rule,
+    'twin'
+  );
+  await Promise.all([
+    cache.getOrCollect('hotel', collect('all', true), 'all'),
+    cache.getOrCollect('hotel', collect('unexpected', false), 'queen')
+  ]);
+  assert.deepEqual(calls, ['twin', 'family', 'all']);
+});
+
+test('room response coverage follows each referenced offer across incremental reads', async () => {
+  const {
+    parseEdgeNetworkResponses
+  } = require('../src/scraper/edge-capture-modules/response-parser');
+  const data = {
+    roomCount: 3,
+    roomList: [{ key: '1', subRoomList: ['1', '2', '3'].map((skey) => ({ skey })) }],
+    physicRoomMap: {
+      1: { id: 1, name: '豪华双床房', occupancy: 3 },
+      2: { id: 2, name: '标准大床房', occupancy: 2 }
+    },
+    saleRoomMap: {
+      1: { id: 1, averagePrice: 397 },
+      2: { id: 2, averagePrice: 441 },
+      3: { id: 3, mealInfo: { title: '2份早餐' } },
+      4: { id: 4 }
+    },
+    compensatedRooms: { roomList: [{ key: '2', subRoomList: [{ skey: '4' }] }] }
+  };
+  const requestMeta = new Map();
+  const roomBlocks = [];
+  const context = {
+    requestMeta,
+    roomBlocks,
+    processedRequestIds: new Set(),
+    incremental: true,
+    template: { room_type: '双床房', room_count: 3 },
+    spiderErrorCodes: new Set()
+  };
+  function addResponse() {
+    requestMeta.set(String(requestMeta.size + 1), {
+      url: 'https://example.invalid/roomPrice',
+      cachedBodyResult: { body: JSON.stringify({ data }) }
+    });
+    return parseEdgeNetworkResponses(context);
+  }
+  let stats = await addResponse();
+  assert.deepEqual(
+    roomBlocks.map((room) => room.price),
+    [397, 441]
+  );
+  assert.deepEqual(stats.incompleteRoomNames, ['豪华双床房']);
+  assert.equal(stats.targetComplete, false);
+  assert.equal(stats.fastPathComplete, false);
+  assert.equal(stats.captureComplete, false);
+
+  data.saleRoomMap[3].averagePrice = 485;
+  stats = await addResponse();
+  assert.ok(roomBlocks.some((room) => room.price === 485));
+  assert.equal(stats.targetComplete, true);
+  assert.equal(stats.fastPathComplete, true);
+  assert.equal(stats.captureComplete, true);
+
+  data.roomList.push({ key: '2', subRoomList: [{ skey: '5' }] });
+  data.saleRoomMap[5] = { id: 5 };
+  data.roomCount = 4;
+  stats = await addResponse();
+  assert.equal(stats.fastPathComplete, true);
+  assert.equal(stats.captureComplete, false);
+  data.saleRoomMap[5].bookingStatusInfo = { isFullRoom: true };
+  stats = await addResponse();
+  assert.equal(stats.captureComplete, true);
+
+  data.roomList[0].subRoomList[2].isFold = 1;
+  stats = await addResponse();
+  assert.equal(stats.targetComplete, false);
+  assert.equal(stats.fastPathComplete, false);
+  assert.ok(!roomBlocks.some((room) => room.price === 485));
+  delete data.roomList[0].subRoomList[2].isFold;
+  data.saleRoomMap[3].bookingStatusInfo = { isFullRoom: true };
+  data.saleRoomMap[2].is_notsatisfied = 'T';
+  data.saleRoomMap[1].averagePrice = 400;
+  stats = await addResponse();
+  assert.equal(stats.targetComplete, true);
+  assert.deepEqual(
+    roomBlocks.filter((room) => room.match_details.status !== 'partial').map((room) => room.price),
+    [400]
+  );
+  Object.assign(data, {
+    roomList: [],
+    compensatedRooms: {},
+    roomCount: 0,
+    isRoomListSoldOut: true,
+    saleRoomMap: {}
+  });
+  stats = await addResponse();
+  assert.equal(stats.targetComplete, true);
+  assert.equal(stats.captureComplete, true);
+  assert.deepEqual(roomBlocks, []);
 });
 
 test('CDP guard shares body reads and prevents automatic actions after mixed price and 203', async () => {
@@ -492,4 +613,81 @@ test('cancellation at the end of cooldown prevents the recovery probe', async ()
   assert.equal(calls, 0);
   assert.equal(controller.probing, false);
   assert.equal(controller.issue.probeAttempted, undefined);
+});
+
+test('a failed pause-state write still stops active workers and blocks new visits', async () => {
+  const controller = new CtripAccessController({ now: () => 1000 });
+  const signals = [];
+  let finish;
+  const gate = new Promise((resolve) => {
+    finish = resolve;
+  });
+  const active = [1, 2].map(() =>
+    controller.run(async (signal) => {
+      signals.push(signal);
+      await gate;
+      return 'late price';
+    })
+  );
+  const outcomes = Promise.allSettled(active);
+  const diskError = Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+  controller.persist = () => {
+    throw diskError;
+  };
+  try {
+    assert.throws(
+      () => controller.report({ httpStatus: 429, headers: { 'Retry-After': '0' } }),
+      (error) => error.code === 'CTRIP_ACCESS_PAUSED' && error.cause === diskError
+    );
+    assert.equal(signals.length, 2);
+    assert.ok(signals.every((signal) => signal.aborted));
+    assert.equal(controller.issue.requiresUserAction, true);
+    assert.equal(controller.issue.stateSaveFailed, true);
+    let visits = 0;
+    await assert.rejects(
+      controller.run(() => ++visits),
+      { code: 'CTRIP_ACCESS_PAUSED' }
+    );
+    assert.equal(visits, 0);
+    let savedIssue;
+    controller.persist = () => {
+      savedIssue = { ...controller.issue };
+    };
+    controller.report({ httpStatus: 429, headers: { 'Retry-After': '0' } });
+    assert.equal(savedIssue.requiresUserAction, true);
+    assert.equal(savedIssue.stateSaveFailed, undefined);
+  } finally {
+    finish();
+  }
+  assert.ok((await outcomes).every((item) => item.reason?.code === 'CTRIP_ACCESS_PAUSED'));
+});
+
+test('a hard denial interrupts an active rate-limit countdown without starting a visit', async () => {
+  const controller = new CtripAccessController();
+  let releaseTimer;
+  controller.sleep = (_ms, signal) =>
+    new Promise((resolve, reject) => {
+      releaseTimer = resolve;
+      signal?.addEventListener('abort', () => reject(new Error('countdown interrupted')), {
+        once: true
+      });
+    });
+  controller.report({ httpStatus: 429, headers: { 'Retry-After': '120' } });
+  let visits = 0;
+  let stopped = false;
+  const task = controller
+    .run(() => ++visits)
+    .catch((error) => {
+      stopped = true;
+      return error;
+    });
+  try {
+    controller.report({ httpStatus: 403 });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(stopped, true);
+    assert.equal(visits, 0);
+    assert.equal((await task).accessIssue.kind, 'access_denied');
+  } finally {
+    releaseTimer();
+  }
 });

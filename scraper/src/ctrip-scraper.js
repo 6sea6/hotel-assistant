@@ -248,7 +248,17 @@ function getEdgeLoginRequiredFields(fallbackCapture = null) {
   };
 }
 
-function getBookingUnavailableFields({ parsedSources = [], fallbackCapture = null } = {}) {
+function getBookingUnavailableFields({
+  parsedSources = [],
+  fallbackCapture = null,
+  hasRoomOffers = false
+} = {}) {
+  if (hasRoomOffers || fallbackCapture?.observedNormalOffers)
+    return {
+      bookingUnavailable: false,
+      bookingUnavailableReason: '',
+      bookingUnavailableSource: ''
+    };
   if (fallbackCapture && fallbackCapture.bookingUnavailable) {
     return {
       bookingUnavailable: true,
@@ -304,7 +314,11 @@ function buildScrapeQualityFields({
   ];
   const settleStats = normalizeSettleStats(fallbackCapture && fallbackCapture.settleStats);
   const loginFields = getEdgeLoginRequiredFields(fallbackCapture);
-  const unavailableFields = getBookingUnavailableFields({ parsedSources, fallbackCapture });
+  const unavailableFields = getBookingUnavailableFields({
+    parsedSources,
+    fallbackCapture,
+    hasRoomOffers: eligibleRooms.length > 0
+  });
 
   return {
     selected_room_source: selectedRoom ? selectedRoom.source || '' : '',
@@ -977,6 +991,7 @@ async function scrapeCtripHotel(url, template, options = {}) {
     capture_complete: Boolean(
       (fallbackCapture?.captureComplete ||
         (fallbackCapture?.bookingUnavailable &&
+          qualityFields.booking_unavailable &&
           !fallbackCapture?.spiderErrorCodes?.includes(203)) ||
         options.htmlPath) &&
       !normalizedRoomBlocks.some((room) => room.dom_verification?.status === 'conflict')
@@ -992,6 +1007,8 @@ async function scrapeCtripHotel(url, template, options = {}) {
       performance.edgeNavigationCount +
       performance.directApiRequestCount
   });
+  qualityFields.raw_capture_complete =
+    qualityFields.capture_complete && (fallbackCapture?.rawCaptureComplete ?? true);
   const edgeLoginFields = getEdgeLoginRequiredFields(fallbackCapture);
   perf.event('detail_quality', {
     phase: 'task_total',

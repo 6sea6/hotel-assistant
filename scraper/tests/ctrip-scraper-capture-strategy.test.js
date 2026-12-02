@@ -299,6 +299,30 @@ test('mobile HTML and direct room replay remain explicit single-hotel diagnostic
   );
 });
 
+test('an unavailable notice cannot complete a capture with visible outstanding offers', async () => {
+  await withScraper(
+    {
+      edgeRoom: makeRoom('豪华双床房', 397, 'edge-cdp'),
+      edgeCaptureExtra: {
+        bookingUnavailable: true,
+        observedNormalOffers: true,
+        captureComplete: false,
+        rawCaptureComplete: false
+      }
+    },
+    async (scrapeCtripHotel) => {
+      const result = await scrapeCtripHotel(
+        'https://hotels.ctrip.com/hotels/detail/?hotelId=98397233',
+        {},
+        { autoEdge: true, captureStrategy: 'browser_first', perf: createPerfRecorder([]) }
+      );
+      assert.equal(result.page_snapshot.booking_unavailable, false);
+      assert.equal(result.page_snapshot.capture_complete, false);
+      assert.equal(result.page_snapshot.raw_capture_complete, false);
+    }
+  );
+});
+
 test('captureStrategy parallel_edge starts HTML and Edge work in parallel', async () => {
   let htmlDone = false;
   let edgeStartedBeforeHtmlDone = false;

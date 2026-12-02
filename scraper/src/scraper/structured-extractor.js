@@ -32,6 +32,16 @@ const ROOM_DEBUG_OMIT_KEYS = new Set([
   'wifiInfo'
 ]);
 
+// Correlate successive observations within one navigation without serializing
+// the site's mapping key in a room or rate plan.
+const mappedReferences = new WeakMap();
+function roomMappingKey(physicalKey, saleKey) {
+  return JSON.stringify([String(physicalKey), String(saleKey)]);
+}
+function getMappedReference(room) {
+  return mappedReferences.get(room.sale_plan);
+}
+
 function stripRoomDebugPayload(value) {
   if (Array.isArray(value)) {
     return value.map((item) => stripRoomDebugPayload(item));
@@ -172,9 +182,9 @@ function extractPriceEvidence(record = {}) {
 function extractPlanEvidence(physicalRoom = {}, saleRoom = {}, subRoom = {}) {
   return {
     physicalRoomId: String(
-      pickFirst(physicalRoom.id, physicalRoom.physicalRoomId, saleRoom.physicalRoomId, '')
+      pickFirst(physicalRoom.id, physicalRoom.physicalRoomId, saleRoom.physicalRoomId) ?? ''
     ),
-    saleRoomId: String(pickFirst(saleRoom.saleRoomId, saleRoom.id, subRoom.sRoomId, '')),
+    saleRoomId: String(pickFirst(saleRoom.saleRoomId, saleRoom.id, subRoom.sRoomId) ?? ''),
     rateKey: /^\d+$/.test(String(subRoom.skey || '')) ? String(subRoom.skey) : '',
     breakfast: normalizeText(saleRoom.mealInfo?.title || saleRoom.breakfast),
     payment: normalizeText(
@@ -296,6 +306,10 @@ function isFullRoomSaleRecord(record) {
   );
 }
 
+function isMappedPriceLocked(saleRoom, snippet) {
+  return Boolean(saleRoom?.bookingStatusInfo?.isHidePrice || /登录看低价|解锁优惠/.test(snippet));
+}
+
 function hasFallbackVisibilityEvidence(physicalRoom, saleRoom, visiblePhysicalRoomIds) {
   const physicalRoomId = normalizeText(
     String(
@@ -359,10 +373,7 @@ function buildCandidateFromRoomMapping(physicalRoom, saleRoom, subRoom, source, 
   const priceEvidence = salePrice.current !== null ? salePrice : subPrice;
   const totalEvidence = salePrice.explicit_total !== null ? salePrice : subPrice;
   const effectivePrices = priceEvidence.current !== null ? [priceEvidence.current] : [];
-  const isPriceLocked = Boolean(
-    (saleRoom && saleRoom.bookingStatusInfo && saleRoom.bookingStatusInfo.isHidePrice) ||
-    /登录看低价|解锁优惠/.test(snippet)
-  );
+  const isPriceLocked = isMappedPriceLocked(saleRoom, snippet);
   const hasRoomIdentity =
     Boolean(title) &&
     Boolean(
@@ -468,6 +479,7 @@ function collectCandidatesFromRoomMapping(record, source = 'api-json') {
         partition
       );
       if (candidate) {
+        mappedReferences.set(candidate.sale_plan, roomMappingKey(physicalRoomId, saleRoomKey));
         candidates.push(candidate);
       }
     }
@@ -517,6 +529,7 @@ function collectCandidatesFromRoomMapping(record, source = 'api-json') {
       source
     );
     if (candidate) {
+      mappedReferences.set(candidate.sale_plan, roomMappingKey(physicalRoomId, saleRoomKey));
       candidates.push(candidate);
     }
   }
@@ -761,8 +774,15 @@ function extractRoomReplayContext(parsedSources, url, template) {
 }
 
 module.exports = {
+  roomMappingKey,
+  getMappedReference,
   deepClone,
   formatCompactDate,
+  extractPriceEvidence,
+  extractStructuredRecordOccupancy,
+  isFoldedRoomRecord,
+  isFullRoomSaleRecord,
+  isMappedPriceLocked,
   collectRoomCandidatesFromPayload,
   extractRoomReplayContext
 };

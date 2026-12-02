@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 
 const {
   buildSessionSettleStepExpression,
+  buildRoomPlanCoverageExpression,
   createSessionSettleBrowserHelpers
 } = require('../src/scraper/edge-capture-modules/session-settle-browser-script');
 
@@ -57,6 +58,7 @@ function matchesSelector(element, selector) {
   const item = selector.trim();
   if (!item) return false;
   if (item === '*') return true;
+  if (item === '[data-saleroom-key]') return element.getAttribute('data-saleroom-key') !== null;
   if (item === '[role="dialog"]') return element.getAttribute('role') === 'dialog';
   const tag = element.tagName.toLowerCase();
   if (/^[a-z][a-z0-9]*$/i.test(item)) {
@@ -431,49 +433,122 @@ test('a requested card is expanded first and a sibling update cannot confirm its
   );
 });
 
-test('an offscreen target uses its own scroll container before remaining rooms', async () => {
-  for (const alreadyParsed of [false, true]) {
-    const title = createElement({ tagName: 'H3', text: '云居家庭房' });
-    const target = createElement({ tagName: 'BUTTON', text: '展示额外2个房型价格' });
-    const remaining = createElement({
-      tagName: 'BUTTON',
-      text: '展示其余5个房型',
-      rect: { top: 250 }
+test('a priced offscreen card opens its outstanding ¥485 plan once in its own scroll container', async () => {
+  const title = createElement({ tagName: 'H3', text: '豪华双床房（全屋智能+小冰箱）' });
+  const target = createElement({ tagName: 'BUTTON', text: '展示额外1个房型价格（¥485起）' });
+  const remaining = createElement({ tagName: 'BUTTON', text: '展示其余5个房型' });
+  const pane = createElement({
+    tagName: 'SECTION',
+    overflowY: 'auto',
+    clientHeight: 300,
+    scrollHeight: 1400,
+    rect: { top: 100, height: 300 }
+  });
+  const plan = (id, text) => createElement({ text, attributes: { 'data-saleroom-key': id } });
+  const rows = [plan('11', '无早餐 ¥397 均'), plan('12', '1份早餐 ¥441 均')];
+  const elements = [remaining, title, target, pane, ...rows];
+  const browser = createFakeBrowser(elements);
+  const root = addMainRoomRoot(browser, elements);
+  const card = createElement({ tagName: 'ARTICLE' });
+  card.contains = (node) => node === target || node === title || rows.includes(node);
+  card.querySelectorAll = (selector) => (selector === '[data-saleroom-key]' ? rows : []);
+  card.parentElement = pane;
+  pane.contains = (node) => node === card || card.contains(node);
+  pane.querySelectorAll = () => [];
+  pane.parentElement = root;
+  root.contains = (node) => node === card || elements.includes(node);
+  for (const node of [title, target, ...rows]) node.parentElement = card;
+  const rect = target.getBoundingClientRect();
+  target.getBoundingClientRect = () => ({ ...rect, top: 1050 - pane.scrollTop });
+  target.click = () => {
+    target.clickCount++;
+    target.innerText = '收起';
+    const added = plan('13', '2份早餐 ¥485 均');
+    added.parentElement = card;
+    rows.push(added);
+    elements.push(added);
+  };
+  const roomTarget = {
+    type: '双床房',
+    pricedNames: [title.innerText],
+    coveredNames: [title.innerText]
+  };
+  await withBrowserGlobals(
+    browser,
+    async (helpers) => {
+      const observe = () => eval(buildRoomPlanCoverageExpression());
+      const expected = (keys, extraPlanCount) => ({
+        scope: 'main_room_list',
+        ambiguous: false,
+        hasRemainingRooms: true,
+        remainingRoomCount: 5,
+        cards: [
+          {
+            name: title.innerText,
+            visiblePlanCount: keys.length,
+            visibleSaleRoomIds: keys,
+            extraPlanCount
+          }
+        ]
+      });
+      assert.deepEqual(observe(), expected(['11', '12'], 1));
+      assert.equal(helpers.clickExpandButtons().clickedCount, 0);
+      assert.equal(pane.scrollTop, 0);
+      roomTarget.coveredNames = [];
+      assert.equal(helpers.clickExpandButtons().clickedCount, 1);
+      await helpers.waitForDomIdle(1, 100);
+      assert.deepEqual(observe(), expected(['11', '12', '13'], 0));
+      assert.deepEqual(browser.window.__ctripExpansionObservations, [
+        { kind: 'rate_plans', changed: true }
+      ]);
+      assert.equal(helpers.clickExpandButtons().clickedCount, 0);
+      assert.equal(target.clickCount, 1);
+      assert.equal(remaining.clickCount, 0);
+      assert.ok(pane.scrollTop > 0);
+      assert.equal(browser.scrollCalls.length, 0);
+      helpers.restoreRoomView();
+      assert.equal(pane.scrollTop, 0);
+    },
+    roomTarget
+  );
+});
+
+test('the ¥251 partial room does not add offers or clicks to the ¥358 twin room', async () => {
+  const title = createElement({ tagName: 'H3', text: '精品双床房' });
+  const row = createElement({ text: '无早餐 ¥358 均', attributes: { 'data-saleroom-key': '21' } });
+  const partialHeading = createElement({ tagName: 'P', text: '以下房间仅满足您的部分要求：' });
+  const partial = createElement({ tagName: 'H3', text: '标准双人房' });
+  const otherRow = createElement({
+    text: '无早餐 ¥251 均',
+    attributes: { 'data-saleroom-key': '22' }
+  });
+  const toggle = createElement({ tagName: 'BUTTON', text: '查看其他房型' });
+  const elements = [title, row, partialHeading, partial, otherRow, toggle];
+  partialHeading.compareDocumentPosition = (node) => (elements.indexOf(node) > 2 ? 4 : 2);
+  const browser = createFakeBrowser(elements);
+  const root = addMainRoomRoot(browser, elements);
+  const card = createElement({ tagName: 'ARTICLE' });
+  card.contains = (node) => node === title || node === row;
+  card.querySelectorAll = () => [row];
+  row.parentElement = card;
+  card.parentElement = root;
+  await withBrowserGlobals(browser, (helpers) => {
+    assert.deepEqual(eval(buildRoomPlanCoverageExpression()), {
+      scope: 'main_room_list',
+      ambiguous: false,
+      cards: [
+        {
+          name: title.innerText,
+          visiblePlanCount: 1,
+          visibleSaleRoomIds: ['21'],
+          extraPlanCount: 0
+        }
+      ]
     });
-    const pane = createElement({
-      tagName: 'SECTION',
-      overflowY: 'auto',
-      clientHeight: 300,
-      scrollHeight: 1400,
-      rect: { top: 100, height: 300 }
-    });
-    const elements = [remaining, title, target, pane];
-    const browser = createFakeBrowser(elements);
-    const root = addMainRoomRoot(browser, elements);
-    const card = createElement({ tagName: 'ARTICLE', text: title.innerText });
-    card.contains = (node) => node === target || node === title;
-    card.querySelectorAll = () => [];
-    card.parentElement = pane;
-    pane.contains = (node) => node === card || card.contains(node);
-    pane.querySelectorAll = () => [];
-    pane.parentElement = root;
-    target.parentElement = card;
-    const rect = target.getBoundingClientRect();
-    target.getBoundingClientRect = () => ({ ...rect, top: 1050 - pane.scrollTop });
-    await withBrowserGlobals(
-      browser,
-      async (helpers) => {
-        assert.equal(helpers.clickExpandButtons().clickedCount, alreadyParsed ? 0 : 1);
-        assert.equal(target.clickCount, alreadyParsed ? 0 : 1);
-        assert.equal(remaining.clickCount, 0);
-        assert.equal(pane.scrollTop > 0, !alreadyParsed);
-        assert.equal(browser.scrollCalls.length, 0);
-        helpers.restoreRoomView();
-        assert.equal(pane.scrollTop, 0);
-      },
-      { type: '家庭房', pricedNames: alreadyParsed ? [title.innerText] : [] }
-    );
-  }
+    assert.equal(helpers.clickExpandButtons().clickedCount, 0);
+    assert.equal(toggle.clickCount, 0);
+    assert.equal(browser.scrollCalls.length, 0);
+  });
 });
 
 test('remaining rooms is confirmed by a new normal room when the target is absent', async () => {

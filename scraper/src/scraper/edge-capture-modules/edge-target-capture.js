@@ -4,6 +4,8 @@ const {
   selectMatchingRooms
 } = require('../room-logic');
 const { evaluateInSession, waitForStableCount } = require('../cdp-utils');
+const { buildRoomPlanCoverageExpression } = require('./room-card-layout');
+const { observeRoomCards, compareVisiblePlans } = require('./visible-plan-coverage');
 const { assertCapturedDetailUrl } = require('./target-reuse');
 const { logEdgeDebug = () => {} } = require('./debug');
 const {
@@ -13,7 +15,8 @@ const {
 const {
   EDGE_CDP_COMMAND_TIMEOUT_MS,
   EDGE_CDP_SHORT_TIMEOUT_MS,
-  buildCdpSendOptions
+  buildCdpSendOptions,
+  isTimeoutLikeError
 } = require('./edge-retry-policy');
 const { parseEdgeNetworkResponses } = require('./response-parser');
 const {
@@ -234,7 +237,79 @@ async function runEdgeTargetCapture({
       ).length;
     const processedRequestIds = new Set();
     let earlyParseStats = null;
+    const observedCards = new Map();
+    let pageCoverage = null;
+    let readCards = true;
+    let coveredNames = [];
+    let observedNormalOffers = false;
+    let minimumRoomCount = 0;
+    let needsRemainingRooms = false;
+    async function checkPageCoverage(stats) {
+      if (readCards) {
+        const names = [
+          ...new Set(roomBlocks.map((room) => room.original_title || room.title).filter(Boolean))
+        ];
+        try {
+          pageCoverage = await evaluateInSession(
+            connection,
+            sessionId,
+            buildRoomPlanCoverageExpression({ names }),
+            { signal, timeoutMs: 1800 }
+          );
+        } catch (error) {
+          if (!isTimeoutLikeError(error)) throw error;
+          pageCoverage = null;
+        }
+        observeRoomCards(observedCards, pageCoverage);
+        observedNormalOffers ||=
+          observedCards.size > 0 || Boolean(pageCoverage?.hasUnassignedNormalOffers);
+        if (pageCoverage?.hasRemainingRooms) {
+          minimumRoomCount = Math.max(
+            minimumRoomCount,
+            observedCards.size + (pageCoverage.remainingRoomCount ?? 1)
+          );
+        }
+        readCards = false;
+      }
+      const coverage = compareVisiblePlans(
+        observedCards,
+        pageCoverage,
+        roomBlocks,
+        template,
+        stats.incompleteRoomNames
+      );
+      coveredNames = coverage.coveredNames;
+      stats.observedNormalOffers = observedNormalOffers || minimumRoomCount > 0;
+      if (stats.soldOut) {
+        if (stats.observedNormalOffers) {
+          stats.soldOut = false;
+          stats.targetComplete = false;
+          stats.captureComplete = false;
+        }
+        return;
+      }
+      const inventoryCoversRoomCount =
+        !minimumRoomCount || stats.normalRoomCount >= minimumRoomCount;
+      needsRemainingRooms = Boolean(
+        pageCoverage?.hasRemainingRooms &&
+        (!inventoryCoversRoomCount || pageCoverage.remainingRoomCount == null)
+      );
+      const targetCovered =
+        coverage.targetCovered &&
+        (coverage.sawTarget || !stats.fastPathComplete) &&
+        inventoryCoversRoomCount &&
+        !needsRemainingRooms;
+      stats.fastPathComplete &&= targetCovered;
+      stats.targetComplete &&= targetCovered;
+      stats.captureComplete &&= coverage.allCovered && stats.targetComplete;
+    }
     const parseReadableResponses = async () => {
+      if (
+        !readCards &&
+        earlyParseStats?.targetComplete &&
+        [...roomRequestMeta.keys()].every((id) => processedRequestIds.has(id))
+      )
+        return;
       earlyParseStats = await parseEdgeNetworkResponses({
         connection,
         sessionId,
@@ -248,9 +323,9 @@ async function runEdgeTargetCapture({
         processedRequestIds,
         incremental: true
       });
+      await checkPageCoverage(earlyParseStats);
       return earlyParseStats;
     };
-    await parseReadableResponses();
     const settlePhase = perf.phase('edge_settle_room_list', { url, captureMethod, targetMode });
     let settleStats = null;
     try {
@@ -269,12 +344,14 @@ async function runEdgeTargetCapture({
         getReadableRoomResponseCount,
         getRoomTarget: () => {
           const title = template?.room_type || template?.roomType || '';
-          if (!title) return {};
+          if (!title) return { coveredNames, needsRemainingRooms };
           const names = roomBlocks
             .filter((room) => doesRoomTypeStrictlyMatch(room, template))
             .flatMap((room) => [room.original_title, room.title])
             .filter(Boolean);
           return {
+            coveredNames,
+            needsRemainingRooms,
             type: deriveStandardRoomType({ title }) || title,
             names: [...new Set([title, ...names])],
             pricedNames: [
@@ -287,7 +364,10 @@ async function runEdgeTargetCapture({
           };
         },
         beforeSettleStep: parseReadableResponses,
-        isCaptureComplete: () => Boolean(earlyParseStats?.fastPathComplete),
+        onSettleStepComplete: () => {
+          readCards = true;
+        },
+        isCaptureComplete: () => Boolean(earlyParseStats?.targetComplete),
         signal
       });
       settleStats = settleResult.stats;
@@ -340,6 +420,9 @@ async function runEdgeTargetCapture({
         matchingOptions,
         signal
       });
+      // Room rows can finish rendering while waiting for the last response.
+      readCards = true;
+      await checkPageCoverage(parseStats);
       responseParsePhase.end('success', buildEdgeResponseParseFields(parseStats));
       return {
         settleStats,

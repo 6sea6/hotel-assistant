@@ -458,6 +458,7 @@ module.exports = {
   classifyCancelPolicy,
   deriveStandardRoomType,
   doesRoomTypeStrictlyMatch,
+  isAllowedOccupancy,
   mergeRoomCandidates,
   normalizeRoomCandidate,
   isPersistableRoomCandidate,

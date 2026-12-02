@@ -1,7 +1,7 @@
-const { isCompleteRoomPayload } = require('../room-response-completeness');
+const { inspectRoomPayload, summarizeRoomCoverage } = require('../room-response-completeness');
 const { mergeRoomCandidates, selectBestRoom, selectMatchingRooms } = require('../room-logic');
 const { findRoomBlocksFromStructuredText, safeJsonParse } = require('../html-parser');
-const { collectRoomCandidatesFromPayload } = require('../structured-extractor');
+const { collectRoomCandidatesFromPayload, getMappedReference } = require('../structured-extractor');
 const { extractSpiderErrorCode } = require('../api-replay');
 const { logEdgeDebug = () => {}, writeEdgeDebugArtifact } = require('./debug');
 const {
@@ -46,11 +46,26 @@ function pruneRawFallbackCandidatesAfterStructuredPrice(roomBlocks) {
   return removedCount;
 }
 
-function shouldUseEdgeRawTextFallback({ isRoomResponse, structuredCandidates }) {
+function shouldUseEdgeRawTextFallback({ isRoomResponse, structuredCandidates, hasRoomMapping }) {
   if (!isRoomResponse) {
     return true;
   }
-  return !Array.isArray(structuredCandidates) || structuredCandidates.length === 0;
+  return (
+    !hasRoomMapping && (!Array.isArray(structuredCandidates) || structuredCandidates.length === 0)
+  );
+}
+
+function discardSupersededPlans(rooms, roomEntries) {
+  const latest = new Map();
+  for (const [, meta] of roomEntries) {
+    for (const key of meta.roomCoverage?.plans.keys() || []) latest.set(key, meta.mappedCandidates);
+  }
+  let count = 0;
+  for (const room of rooms) {
+    const current = latest.get(getMappedReference(room));
+    if (!current || current.has(room)) rooms[count++] = room;
+  }
+  rooms.length = count;
 }
 
 function isEdgeRoomFastPathComplete(roomBlocks, template, matchingOptions = {}) {
@@ -324,8 +339,6 @@ async function parseEdgeNetworkResponses({
         }
         continue;
       }
-      processedRequestIds.add(requestId);
-      meta.captureComplete = isRoomResponse && isCompleteRoomPayload(parsed);
       stats.parsedResponseCount += 1;
       if (isRoomResponse) {
         stats.roomResponseCount += 1;
@@ -349,6 +362,11 @@ async function parseEdgeNetworkResponses({
       stats.structuredCandidateCount += structuredCandidates.length;
       const shouldUseRawFallback = shouldUseEdgeRawTextFallback({
         isRoomResponse,
+        hasRoomMapping: Boolean(
+          parsed?.data?.saleRoomMap &&
+          parsed?.data?.physicRoomMap &&
+          Array.isArray(parsed.data.roomList)
+        ),
         roomBlocks,
         structuredCandidates,
         template,
@@ -360,6 +378,11 @@ async function parseEdgeNetworkResponses({
             source: candidate.source || 'edge-cdp-raw'
           }))
         : [];
+      if (isRoomResponse) {
+        meta.roomCoverage = inspectRoomPayload(parsed, template, matchingOptions);
+        meta.mappedCandidates = new WeakSet(structuredCandidates);
+      }
+      processedRequestIds.add(requestId);
       if (shouldUseRawFallback) {
         stats.rawFallbackUsedCount += 1;
         stats.rawFallbackCandidateCount += fallbackTextCandidates.length;
@@ -376,7 +399,8 @@ async function parseEdgeNetworkResponses({
       }
       if (
         isRoomResponse &&
-        meta.captureComplete &&
+        meta.roomCoverage?.inventoryComplete &&
+        ![...meta.roomCoverage.plans.values()].some((gap) => gap?.target) &&
         isEdgeRoomFastPathComplete(roomBlocks, template, matchingOptions)
       ) {
         state.fastPathComplete = true;
@@ -398,14 +422,19 @@ async function parseEdgeNetworkResponses({
     );
     state.fastPathComplete = isEdgeRoomFastPathComplete(roomBlocks, template, matchingOptions);
   }
-  stats.captureComplete =
-    [...requestMeta.values()].some((meta) => meta.captureComplete) &&
-    [...requestMeta]
-      .filter(([, meta]) => isRoomListNetworkResponse(meta.url))
-      .every(([id]) => processedRequestIds.has(id)) &&
-    !spiderErrorCodes.has(203);
+  const roomEntries = [...requestMeta].filter(([, meta]) => isRoomListNetworkResponse(meta.url));
+  const coverage = summarizeRoomCoverage(roomEntries.map(([, meta]) => meta.roomCoverage));
+  const allRead =
+    roomEntries.every(([id]) => processedRequestIds.has(id)) && !spiderErrorCodes.has(203);
+  stats.soldOut = allRead && coverage.soldOut;
+  stats.normalRoomCount = allRead ? coverage.normalRoomCount : null;
+  if (stats.soldOut) roomBlocks.length = 0;
+  else discardSupersededPlans(roomBlocks, roomEntries);
+  stats.captureComplete = allRead && coverage.captureComplete;
+  stats.targetComplete = allRead && coverage.targetComplete;
+  stats.incompleteRoomNames = coverage.incompleteRoomNames;
   stats.fastPathComplete =
-    stats.captureComplete && isEdgeRoomFastPathComplete(roomBlocks, template, matchingOptions);
+    stats.targetComplete && isEdgeRoomFastPathComplete(roomBlocks, template, matchingOptions);
   stats.responseParseElapsedMs = Date.now() - startedAt;
   if (roomEntryCount > 0 && !state.fastPathComplete) {
     stats.fallbackFullParseUsed = true;

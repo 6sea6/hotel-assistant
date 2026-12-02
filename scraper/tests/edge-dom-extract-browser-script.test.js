@@ -180,7 +180,12 @@ test('read-only DOM verification reads scoped sale rows and ignores reference an
     assert.equal(unsupported.unsupportedKeyCount, 1);
     assert.equal(unsupported.saleRows.length, 3);
     assert.doesNotMatch(JSON.stringify(unsupported), /opaque-fixture/);
+    marker.innerText = '以下房间仅满足您的部分要求：';
     const expression = buildSalePlanVerificationExpression();
+    assert.deepEqual(
+      eval(expression).saleRows.map((row) => row.matchStatus),
+      ['full', 'partial', 'partial']
+    );
     assert.doesNotMatch(expression, /\.click\(|cookie|Escape|data-.*(?:encoded|notsatisfied)/);
   });
 });

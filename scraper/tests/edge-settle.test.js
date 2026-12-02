@@ -3,13 +3,14 @@ function completeRoomPayload() {
     data: {
       roomCount: 1,
       roomList: [{ key: 'physical', subRoomList: [{ skey: 'sale' }] }],
-      saleRoomMap: { sale: {} },
-      physicRoomMap: { physical: {} }
+      saleRoomMap: { sale: { price: 288 } },
+      physicRoomMap: { physical: { name: '标准大床房' } }
     }
   };
 }
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const structuredExtractor = require('../src/scraper/structured-extractor');
 
 function installMock(modulePath, exports) {
   const resolvedPath = require.resolve(modulePath);
@@ -17,7 +18,10 @@ function installMock(modulePath, exports) {
     id: resolvedPath,
     filename: resolvedPath,
     loaded: true,
-    exports
+    exports:
+      modulePath === '../src/scraper/structured-extractor'
+        ? { ...structuredExtractor, ...exports }
+        : exports
   };
   return resolvedPath;
 }

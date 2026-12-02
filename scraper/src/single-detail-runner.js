@@ -1,7 +1,7 @@
 const { buildRoomSelectionDiagnostics, selectBestRoom } = require('./scraper/room-logic');
 const path = require('path');
 const { getCtripAccessController } = require('./ctrip-access-controller');
-const { captureKey, rawCaptureKey } = require('./task-capture-cache');
+const { captureKey, rawCaptureKey, isRawCaptureComplete } = require('./task-capture-cache');
 const { DEFAULT_AMAP_KEY } = require('./constants');
 const { scrapeCtripHotel } = require('./ctrip-scraper');
 const { getCompareAppStorePath } = require('./compare-app-bridge');
@@ -152,14 +152,11 @@ class SingleDetailRunner {
     const scraped = cache
       ? await cache.getOrCollect(
           rawCaptureKey(itemTemplate.ctrip_url, itemTemplate, accessController?.epoch || 0),
-          runCapture
+          runCapture,
+          checkpointKey
         )
       : await runCapture();
-    if (
-      cache &&
-      scraped.page_snapshot?.capture_complete &&
-      Array.isArray(scraped.raw_room_candidates)
-    ) {
+    if (cache && isRawCaptureComplete(scraped) && Array.isArray(scraped.raw_room_candidates)) {
       const matchingOptions = {
         includeFourPersonRoomsForThreePersonTemplate: Boolean(
           compareAppSettings.includeFourPersonRoomsForThreePersonTemplate

@@ -118,11 +118,17 @@ function attachCtripCdpGuard(connection, sessionId, controller, signal) {
     if (/getHotelRoomList|fetchHotelList|getHotelList/i.test(response.url))
       guard.roomRequests.add(requestId);
     controller.metrics.businessRequests += 1;
-    controller.report({
-      httpStatus: response.status,
-      headers: response.headers,
-      source: 'browser_response'
-    });
+    try {
+      controller.report({
+        httpStatus: response.status,
+        headers: response.headers,
+        source: 'browser_response'
+      });
+    } catch (error) {
+      // The controller already paused all workers. Its next check reports the write
+      // failure to the task; throwing here would escape the socket event handler.
+      if (!error.accessIssue?.stateSaveFailed) throw error;
+    }
   });
   const cancel = () => {
     state

@@ -1,66 +1,27 @@
-function createSessionSettleBrowserHelpers(roomTarget = {}) {
+const {
+  createRoomCardLayout,
+  buildRoomCardLayoutSource,
+  buildRoomPlanCoverageExpression
+} = require('./room-card-layout');
+
+function createSessionSettleBrowserHelpers(
+  roomTarget = {},
+  layout = createRoomCardLayout(roomTarget)
+) {
+  const {
+    getMainRoomRoot,
+    textOf,
+    readRoomLayout,
+    getRoomCard,
+    matchesTargetName,
+    isPlanExpansion,
+    isRemainingRooms
+  } = layout;
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   // Each CDP expression has a bounded action budget, below its evaluation timeout.
   const deadline = Date.now() + 4500;
   const assertBudget = () => {
     if (Date.now() >= deadline) throw new Error('Room settle timeout: action budget exceeded');
-  };
-  const getMainRoomRoot = () =>
-    Array.from(
-      document.querySelectorAll(
-        '[data-test-id="mainRoomList"], [data-testid="mainRoomList"], [aria-label="hotelRoomList"]'
-      )
-    ).find(
-      (element) =>
-        isVisibleRect(element.getBoundingClientRect()) &&
-        !element.closest?.('[role="dialog"], [aria-modal="true"]')
-    ) || null;
-  const textOf = (element) => (element.innerText || element.textContent || '').trim();
-  const readRoomLayout = (root) => {
-    const titleNodes = [];
-    const partialMarkers = [];
-    const knownNames = roomTarget.names || [];
-    for (const node of root.querySelectorAll(
-      'h2, h3, h4, [role="heading"], button, [role="button"], a, span, div, p'
-    )) {
-      if (
-        !isVisibleRect(node.getBoundingClientRect()) ||
-        node.closest?.('[role="dialog"], [aria-modal="true"]')
-      )
-        continue;
-      const text = textOf(node);
-      if (/^以下房间可满足您的部分要求[:：]?$/.test(text)) {
-        partialMarkers.push(node);
-      } else if (
-        text &&
-        text.length <= 70 &&
-        !/\n|预订|展开|查看|展示|收起/.test(text) &&
-        (knownNames.includes(text) ||
-          /(?:床房|床间|家庭房|亲子房|三人房|三人间|套房|标准间|大床|双床)(?:[（(][^()（）]*[）)])?$/.test(
-            text
-          ))
-      ) {
-        titleNodes.push({ node, name: text });
-      }
-    }
-    const isPartial = (node) =>
-      partialMarkers.some((marker) => Boolean(marker.compareDocumentPosition?.(node) & 4));
-    return { titles: titleNodes.filter(({ node }) => !isPartial(node)), isPartial };
-  };
-  const getRoomCard = (button, root, layout) => {
-    let fallback = null;
-    for (let node = button.parentElement; node && node !== root; node = node.parentElement) {
-      const names = new Set(
-        layout.titles.filter((title) => node.contains(title.node)).map((title) => title.name)
-      );
-      if (names.size > 1) break;
-      if (names.size === 1) {
-        const card = { node, name: [...names][0] };
-        fallback ||= card;
-        if (node.querySelectorAll('[data-saleroom-key]').length) return card;
-      }
-    }
-    return fallback;
   };
   const readExpansionItems = (pending, layout) => {
     if (pending.kind === 'rate_plans') {
@@ -155,8 +116,6 @@ function createSessionSettleBrowserHelpers(roomTarget = {}) {
     else element.scrollTop = next;
     movements.set(element, { origin, last: position() });
   };
-  const matchesTargetName = (name) =>
-    roomTarget.names?.includes(name) || (roomTarget.type && name.includes(roomTarget.type));
   const isControlInView = (element, root, reveal = false) => {
     // Consider clipping inside the room list as well as the page viewport.
     const center = () => {
@@ -469,14 +428,12 @@ function createSessionSettleBrowserHelpers(roomTarget = {}) {
     '[data-click]'
   ];
   const FALLBACK_EXPAND_SCAN_SELECTORS = [...EXPLICIT_EXPAND_SCAN_SELECTORS, 'div', 'span'];
-  const getExpandScanElements = (_includeGenericText = true, options = {}) => {
+  const getExpandScanElements = () => {
     const root = getMainRoomRoot();
     if (!root) return [];
-    const bounds = options.roomSectionBounds || getRoomSectionBounds();
-    const elements = Array.from(root.querySelectorAll(FALLBACK_EXPAND_SCAN_SELECTORS.join(', ')));
-    return bounds && bounds.detected
-      ? elements.filter((element) => isElementInRoomSection(element, bounds))
-      : elements;
+    return Array.from(root.querySelectorAll(FALLBACK_EXPAND_SCAN_SELECTORS.join(', '))).filter(
+      (element) => !element.closest?.('[role="dialog"], [aria-modal="true"]')
+    );
   };
   const isActionableExplicitExpandElement = (element, text, rect) => {
     const tagName = element.tagName || '';
@@ -602,9 +559,9 @@ function createSessionSettleBrowserHelpers(roomTarget = {}) {
     if (!window.__ctripUnconfirmedRoomKeys) window.__ctripUnconfirmedRoomKeys = new Set();
     const processedElements = options.processedElements || new Set();
     const classifyExpansion = (text) =>
-      /^展示额外\s*\d+个房型价格$|^更多房型价格$/.test(text)
+      isPlanExpansion(text)
         ? 'rate_plans'
-        : /^展示其余\s*\d+个房型$|^(?:展开全部房型|查看全部房型|全部房型)$/.test(text)
+        : isRemainingRooms(text)
           ? 'remaining_rooms'
           : /^查看其他房型$/.test(text)
             ? 'partial_rooms'
@@ -677,11 +634,16 @@ function createSessionSettleBrowserHelpers(roomTarget = {}) {
       const card = kind === 'rate_plans' ? getRoomCard(element, root, layout) : null;
       if (kind === 'rate_plans' && roomTarget.type && !(card && matchesTargetName(card.name)))
         continue;
-      if (kind === 'remaining_rooms' && (targetPresent || hasParsedTarget)) continue;
+      if (card && roomTarget.coveredNames?.includes(card.name)) continue;
+      if (kind === 'remaining_rooms' && (targetPresent || hasParsedTarget)) {
+        const targetCardPending = layout.titles.some(
+          ({ name }) => matchesTargetName(name) && !roomTarget.coveredNames?.includes(name)
+        );
+        if (!roomTarget.needsRemainingRooms || targetCardPending) continue;
+      }
       const scope = kind === 'rate_plans' ? card?.node : root;
       if (window.__ctripUnconfirmedRoomScopes.has(scope || element)) continue;
       const inView = !roomTarget.type || isControlInView(element, root);
-      if (!inView && roomTarget.pricedNames?.includes(card?.name)) continue;
       candidates.push({ element, kind, scope, name: card?.name, genericKey, inView });
     }
     if (roomTarget.type) candidates.sort((a, b) => Number(b.inView) - Number(a.inView));
@@ -748,7 +710,7 @@ function createSessionSettleBrowserHelpers(roomTarget = {}) {
       roomSectionStartY: Math.round(roomSectionBounds.startY || 0),
       roomSectionEndY: Math.round(roomSectionBounds.endY || 0)
     };
-    const explicitStats = scanExpandElements(getExpandScanElements(false), {
+    const explicitStats = scanExpandElements(getExpandScanElements(), {
       allowGeneric: false,
       includePartialMatches: options.includePartialMatches === true,
       processedElements
@@ -758,7 +720,7 @@ function createSessionSettleBrowserHelpers(roomTarget = {}) {
 
     if (explicitStats.clickedCount === 0 && allowGenericFallback) {
       result.genericFallbackScanCount = 1;
-      const fallbackStats = scanExpandElements(getExpandScanElements(true), {
+      const fallbackStats = scanExpandElements(getExpandScanElements(), {
         allowGeneric: false,
         includePartialMatches: options.includePartialMatches === true,
         processedElements
@@ -962,9 +924,10 @@ const SESSION_SETTLE_HELPER_NAMES = [
 function buildSessionSettleHelpersSource(roomTarget = {}) {
   const helperBindings = SESSION_SETTLE_HELPER_NAMES.join(',\n  ');
   return `
+const roomTarget = ${JSON.stringify(roomTarget)};
 const {
   ${helperBindings}
-} = (${createSessionSettleBrowserHelpers.toString()})(${JSON.stringify(roomTarget)});
+} = (${createSessionSettleBrowserHelpers.toString()})(roomTarget, ${buildRoomCardLayoutSource('roomTarget')});
 `;
 }
 
@@ -981,5 +944,6 @@ module.exports = {
   SESSION_SETTLE_HELPER_NAMES,
   buildSessionSettleHelpersSource,
   buildSessionSettleStepExpression,
+  buildRoomPlanCoverageExpression,
   createSessionSettleBrowserHelpers
 };

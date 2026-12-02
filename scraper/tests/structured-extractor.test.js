@@ -6,6 +6,54 @@ const { mergeRoomCandidates, selectMatchingRooms } = require('../src/scraper/roo
 const { verifySalePlanRows } = require('../src/scraper/edge-capture-modules/edge-dom-extract');
 const { buildEligibleRoomRecords } = require('../src/hotel-record');
 
+test('visible occupancy and prices belong to the sale row and conflicting guest labels require review', () => {
+  const { runInNewContext } = require('node:vm');
+  const {
+    buildSalePlanVerificationExpression
+  } = require('../src/scraper/edge-capture-modules/dom-extract-browser-script');
+  const element = { getBoundingClientRect: () => ({ width: 20, height: 20 }), closest: () => null };
+  const row = (key, text, labels, ownLabel = '') => ({
+    ...element,
+    innerText: text,
+    getAttribute: (name) => (name === 'data-saleroom-key' ? key : ownLabel),
+    querySelectorAll: (selector) =>
+      selector === '[aria-label]'
+        ? labels.map((label) => ({ ...element, getAttribute: () => label }))
+        : []
+  });
+  const rows = [
+    row('1', '最多 3 位\n2份早餐', ['Current price ¥485']),
+    row('2', '无早餐\n仅剩1间', ['Current price ¥358', '最多3位']),
+    row('3', '最多3份早餐\n仅剩2间', ['Current price ¥251']),
+    row('4', '3人入住', ['Current price ¥397'], '最多2位')
+  ];
+  rows.unshift({
+    ...row('5', '最多2位\n最多3位', ['Current price ¥358']),
+    querySelector: () => rows[1]
+  });
+  const root = {
+    ...element,
+    querySelectorAll: (selector) => (selector === '[data-saleroom-key]' ? rows : [])
+  };
+  const payload = runInNewContext(buildSalePlanVerificationExpression(), {
+    document: { querySelectorAll: () => [root] },
+    window: { getComputedStyle: () => ({}) }
+  });
+  assert.deepEqual(
+    Array.from(payload.saleRows, (r) => r.occupancy),
+    [3, 3, null, null]
+  );
+  assert.deepEqual(
+    Array.from(payload.saleRows, (r) => r.current),
+    [485, 358, 251, 397]
+  );
+  const room = { price: 397, occupancy: 3, sale_plan: { saleRoomId: '4' } };
+  verifySalePlanRows([room], payload);
+  assert.equal(room.dom_verification.status, 'conflict');
+  assert.ok(room.dom_verification.conflicts.includes('occupancy_labels'));
+  assert.deepEqual(Array.from(room.dom_verification.evidence.occupancyClaims).sort(), [2, 3]);
+});
+
 test('logged-in offline sample retains four whole plans, price basis and query context', () => {
   const sample = require('../../docs/ctrip-logged-in-sample.json');
   const template = {

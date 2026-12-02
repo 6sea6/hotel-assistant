@@ -88,11 +88,15 @@ function accessError(issue) {
       : '携程请求限流，采集正在等待允许恢复时间。',
     login_required: '携程登录状态需要确认；关闭浏览器不会自动恢复任务。'
   };
-  return Object.assign(new Error(messages[issue.kind] || '采集已暂停'), {
-    name: 'CtripAccessError',
-    code: 'CTRIP_ACCESS_PAUSED',
-    accessIssue: { ...issue }
-  });
+  const message = messages[issue.kind] || '采集已暂停';
+  return Object.assign(
+    new Error(issue.stateSaveFailed ? message + ' 本地暂停状态保存失败。' : message),
+    {
+      name: 'CtripAccessError',
+      code: 'CTRIP_ACCESS_PAUSED',
+      accessIssue: { ...issue }
+    }
+  );
 }
 
 class CtripAccessController {
@@ -158,7 +162,7 @@ class CtripAccessController {
       previous?.requiresUserAction &&
       (previous.kind !== 'rate_limited' || issue.kind === 'rate_limited')
     ) {
-      if (previous.resumeAt === this.rateLimitUntil) return previous;
+      if (previous.resumeAt === this.rateLimitUntil && !previous.stateSaveFailed) return previous;
       issue = previous;
     }
     const activeIssue = {
@@ -171,10 +175,19 @@ class CtripAccessController {
         previous?.probeAttempted
       )
     };
+    delete activeIssue.stateSaveFailed;
     this.issue = activeIssue;
     this.metrics.pauses += 1;
-    this.persist();
-    for (const listener of this.listeners) listener(activeIssue);
+    try {
+      this.persist();
+    } catch (cause) {
+      activeIssue.requiresUserAction = true;
+      activeIssue.stateSaveFailed = true;
+      throw Object.assign(accessError(activeIssue), { cause });
+    } finally {
+      // A failed state write must still cancel every active browser operation.
+      for (const listener of this.listeners) listener(activeIssue);
+    }
     return activeIssue;
   }
 
@@ -233,6 +246,24 @@ class CtripAccessController {
     }
   }
 
+  async waitForRateLimit(pending, signal) {
+    const timer = new AbortController();
+    const interrupt = () => timer.abort();
+    const unsubscribe = this.subscribe(interrupt);
+    signal?.addEventListener('abort', interrupt, { once: true });
+    try {
+      // Chunk long server delays. A new restriction supersedes this deadline immediately.
+      while (pending === this.issue && !timer.signal.aborted && this.now() < pending.resumeAt) {
+        await this.sleep(Math.min(60000, pending.resumeAt - this.now()), timer.signal);
+      }
+    } catch (error) {
+      if (!timer.signal.aborted) throw error;
+    } finally {
+      unsubscribe();
+      signal?.removeEventListener('abort', interrupt);
+    }
+  }
+
   async run(operation, { signal } = {}) {
     let transientRetried = false;
     let rateRetried = false;
@@ -254,10 +285,7 @@ class CtripAccessController {
         }
         const pending = this.issue;
         const started = this.now();
-        // Chunk long server delays to avoid the Node timer overflow limit.
-        while (pending === this.issue && this.now() < pending.resumeAt) {
-          await this.sleep(Math.min(60000, pending.resumeAt - this.now()), signal);
-        }
+        if (started < pending.resumeAt) await this.waitForRateLimit(pending, signal);
         this.metrics.cooldownMs += Math.max(
           0,
           this.now() - Math.max(started, this.cooldownAccountedThrough || started)

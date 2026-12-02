@@ -43,6 +43,7 @@ function verifySalePlanRows(candidates, payload) {
     }
     const row = matches[0];
     const conflicts = [];
+    if (row.occupancyClaims?.length > 1) conflicts.push('occupancy_labels');
     if (row.current != null && Number(room.price) !== Number(row.current))
       conflicts.push('current_price');
     if (

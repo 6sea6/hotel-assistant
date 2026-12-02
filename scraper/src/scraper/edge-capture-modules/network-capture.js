@@ -342,11 +342,7 @@ async function captureRoomCandidatesWithEdge(url, template, edgeSessionOptions =
     }
     // Always run DOM extraction (works for both reused and new tabs), but keep it best-effort
     // once room API data has already produced candidates.
-    const apiCaptureComplete = Boolean(
-      edgeParseStats &&
-      edgeParseStats.fastPathComplete &&
-      isEdgeRoomFastPathComplete(roomBlocks, template)
-    );
+    const apiCaptureComplete = Boolean(edgeParseStats?.fastPathComplete);
     domExtractResult = await extractEdgeDomRoomCandidates({
       connection,
       sessionId,
@@ -397,19 +393,27 @@ async function captureRoomCandidatesWithEdge(url, template, edgeSessionOptions =
     );
     networkTracker.assertCurrentFrame(frameTree?.frame);
     const html = snapshot.html;
+    const bookingUnavailable =
+      !selectedRoom &&
+      !edgeParseStats?.observedNormalOffers &&
+      Boolean(edgeParseStats?.soldOut || domExtractResult?.bookingUnavailable);
+    const bookingUnavailableReason = bookingUnavailable
+      ? domExtractResult?.bookingUnavailableReason || '当前日期无可订房型'
+      : '';
     if (!selectedRoom) {
       return {
         html,
-        captureComplete: Boolean(edgeParseStats?.captureComplete),
+        captureComplete: Boolean(edgeParseStats?.targetComplete),
+        rawCaptureComplete: Boolean(edgeParseStats?.captureComplete),
+        observedNormalOffers: Boolean(edgeParseStats?.observedNormalOffers),
         roomBlocks: mergedBlocks,
         selectedRoom: null,
         trackedUrls: [...trackedUrls],
         spiderErrorCodes: [...spiderErrorCodes],
         edgeWaitedForSettle: Boolean(settleStats),
         settleStats,
-        bookingUnavailable: Boolean(domExtractResult && domExtractResult.bookingUnavailable),
-        bookingUnavailableReason:
-          (domExtractResult && domExtractResult.bookingUnavailableReason) || '',
+        bookingUnavailable,
+        bookingUnavailableReason,
         ...buildLoginPromptResultFields(loginPromptDetection, mergedBlocks),
         error:
           spiderErrorCodes.size > 0
@@ -420,16 +424,17 @@ async function captureRoomCandidatesWithEdge(url, template, edgeSessionOptions =
 
     return {
       html,
-      captureComplete: Boolean(edgeParseStats?.captureComplete),
+      captureComplete: Boolean(edgeParseStats?.targetComplete),
+      rawCaptureComplete: Boolean(edgeParseStats?.captureComplete),
+      observedNormalOffers: Boolean(edgeParseStats?.observedNormalOffers),
       roomBlocks: mergedBlocks,
       selectedRoom,
       trackedUrls: [...trackedUrls],
       spiderErrorCodes: [...spiderErrorCodes],
       edgeWaitedForSettle: Boolean(settleStats),
       settleStats,
-      bookingUnavailable: Boolean(domExtractResult && domExtractResult.bookingUnavailable),
-      bookingUnavailableReason:
-        (domExtractResult && domExtractResult.bookingUnavailableReason) || '',
+      bookingUnavailable,
+      bookingUnavailableReason,
       ...buildLoginPromptResultFields(loginPromptDetection, mergedBlocks),
       error: ''
     };
