@@ -102,6 +102,28 @@ function isCtripHost(hostname) {
   return /(^|\.)ctrip\.com$/i.test(String(hostname || ''));
 }
 
+// Preserve booking conditions carried by a detail link across URL normalization.
+const DETAIL_ROOM_COUNT_FIELDS = ['crn', 'roomQuantity', 'rooms', 'roomNum'];
+const DETAIL_CURRENCY_FIELDS = ['curr', 'currency', 'barcurr'];
+const DETAIL_QUERY_FIELDS = [
+  'detailFilters',
+  ...DETAIL_ROOM_COUNT_FIELDS,
+  ...DETAIL_CURRENCY_FIELDS
+];
+
+function copyDetailConditions(rawUrl, target) {
+  let source;
+  try {
+    source = new URL(rawUrl, target.origin);
+  } catch {
+    return;
+  }
+  if (!isCtripHost(source.hostname)) return;
+  for (const key of DETAIL_QUERY_FIELDS) {
+    for (const value of source.searchParams.getAll(key)) target.searchParams.append(key, value);
+  }
+}
+
 function isCtripHotelUrl(url) {
   try {
     const parsed = new URL(cleanExtractedUrl(url));
@@ -201,8 +223,8 @@ function extractCtripUrlsFromInput(input = {}) {
 function extractStayDates(url) {
   try {
     const parsed = new URL(url);
-    let checkIn = parsed.searchParams.get('checkIn') || '';
-    let checkOut = parsed.searchParams.get('checkOut') || '';
+    let checkIn = parsed.searchParams.get('checkIn') || parsed.searchParams.get('checkin') || '';
+    let checkOut = parsed.searchParams.get('checkOut') || parsed.searchParams.get('checkout') || '';
 
     if (!checkIn) {
       const atime = parsed.searchParams.get('atime');
@@ -282,6 +304,7 @@ function buildDesktopUrl(rawUrl, overrides = {}) {
   if (hotelId) {
     const desktopUrl = new URL('https://hotels.ctrip.com/hotels/detail/');
     desktopUrl.searchParams.set('hotelId', hotelId);
+    copyDetailConditions(normalizedUrl, desktopUrl);
     applyStayOptions(desktopUrl, stayOptions);
     return desktopUrl.toString();
   }
@@ -324,6 +347,7 @@ function buildMobileUrl(rawUrl, overrides = {}) {
 
   if (hotelId) {
     const mobileUrl = new URL(`https://m.ctrip.com/html5/hotel/hoteldetail/${hotelId}.html`);
+    copyDetailConditions(normalizedUrl, mobileUrl);
     applyStayOptions(mobileUrl, stayOptions);
     return mobileUrl.toString();
   }
@@ -349,6 +373,9 @@ function buildUrlOverridesFromTemplate(template = {}) {
 }
 
 module.exports = {
+  DETAIL_ROOM_COUNT_FIELDS,
+  DETAIL_CURRENCY_FIELDS,
+  DETAIL_QUERY_FIELDS,
   buildDesktopUrl,
   buildListPageUrl,
   buildMobileUrl,

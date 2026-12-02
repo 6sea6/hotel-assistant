@@ -365,6 +365,86 @@ test('runHotelImportTask resolves address before expanding Ctrip inputs', async 
   }
 });
 
+test('address batch keeps its queue and committed hotel across repeated pauses', async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'hotel-batch-resume-'));
+  const hotelInputs = ['101', '102'].map((hotelId) => ({
+    hotelId,
+    url: `https://hotels.ctrip.com/hotels/${hotelId}.html`,
+    source: 'list-prefilter'
+  }));
+  let limited = true;
+  let searches = 0;
+  const { calls, mockedPaths } = installFastModeTaskRunnerMocks(directory, {
+    hotelInputs,
+    scrapeResultForHotelInput(hotel) {
+      if (limited && hotel.hotelId === '102') {
+        throw Object.assign(new Error('暂停'), {
+          accessIssue: { kind: 'rate_limited', requiresUserAction: true }
+        });
+      }
+      const room = { title: '大床房', standard_title: '大床房', occupancy: 1, price: 200 };
+      return {
+        hotel_name: hotel.hotelId,
+        room,
+        room_candidates: [room],
+        eligible_rooms: [room],
+        page_snapshot: {
+          capture_complete: true,
+          source_url: hotel.url,
+          room_price_visible: true,
+          saved_html_files: []
+        }
+      };
+    }
+  });
+  mockedPaths.push(
+    installMock('../src/scraper/list-page-address-search', {
+      async resolveCtripListUrlFromAddress() {
+        searches++;
+        return 'https://hotels.ctrip.com/hotels/list?cityId=2';
+      }
+    })
+  );
+  t.after(() => {
+    clearModules(mockedPaths);
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  const { runHotelImportTask } = require('../src/task-runner');
+  const { markCheckpointWritten } = require('../src/task-checkpoint');
+  const args = {
+    inputMode: 'address',
+    addressQuery: '测试地址',
+    templateId: 'tpl-fast',
+    'skip-transit': true,
+    'batch-concurrency': 1,
+    'report-level': 'off'
+  };
+  const run = (resumeTaskId) =>
+    runHotelImportTask({ ...args, resumeTaskId }, { taskId: 'batch', workingDirectory: directory });
+  const first = await run();
+  assert.equal(first.status, 'paused');
+  assert.equal(first.items.length, 1);
+  const [a] = first.items;
+  markCheckpointWritten(
+    path.join(directory, 'output', 'task-progress'),
+    first.resumeTaskId,
+    a.checkpointKey
+  );
+  const second = await run(first.resumeTaskId);
+  assert.equal(second.status, 'paused');
+  assert.equal(second.items[0].resumedFromCheckpoint, true);
+  limited = false;
+  const final = await run(second.resumeTaskId);
+  assert.equal(final.success, true);
+  assert.equal(final.items[0].resumedFromCheckpoint, true);
+  assert.deepEqual(
+    calls.order.filter((entry) => entry.startsWith('scrape:')),
+    ['scrape:101', 'scrape:102', 'scrape:102', 'scrape:102']
+  );
+  assert.equal(searches, 1);
+  assert.equal(calls.expandedArgs.length, 1);
+});
+
 test('runHotelImportTask marks apply-output perf records as apply_output task kind', async () => {
   const taskRunnerPath = require.resolve('../src/task-runner');
   const perfPath = require.resolve('../src/runtime/perf');

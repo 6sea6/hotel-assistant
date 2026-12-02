@@ -1,6 +1,30 @@
 const { connectToDebugger } = require('../scraper/cdp-utils');
 const { collectRoomCandidatesFromPayload } = require('../scraper/structured-extractor');
 const { wait } = require('../ctrip-access-controller');
+const {
+  assertCapturedDetailUrl,
+  buildEdgeReuseSignature
+} = require('../scraper/edge-capture-modules/target-reuse');
+
+function matchesConfirmationPage(actualUrl, expectedUrl) {
+  try {
+    const page = new URL(actualUrl);
+    if (page.protocol !== 'https:' || !/(^|\.)ctrip\.com$/i.test(page.hostname)) return false;
+    if (buildEdgeReuseSignature(expectedUrl)) assertCapturedDetailUrl(actualUrl, expectedUrl);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isConfirmedRoomDocument(request, frame, expectedUrl) {
+  return Boolean(
+    request?.loaderId &&
+    request.loaderId === frame?.loaderId &&
+    (!request.frameId || request.frameId === frame.id) &&
+    matchesConfirmationPage(frame.url, expectedUrl)
+  );
+}
 
 const CONFIRM_EXPRESSION = `(() => {
   if (!/(^|\\.)ctrip\\.com$/.test(location.hostname)) return { userConfirmed: false, pageVerified: false };
@@ -15,15 +39,15 @@ const CONFIRM_EXPRESSION = `(() => {
     button.onclick = () => { window.__hotelCollectConfirmed = true; };
     document.body.appendChild(button);
   }
-  return { userConfirmed: window.__hotelCollectConfirmed === true, pageVerified: !blocked };
+  return { userConfirmed: window.__hotelCollectConfirmed === true, pageVerified: !blocked, url: location.href };
 })()`;
 
-async function monitorLoginConfirmation(port, signal) {
+async function monitorLoginConfirmation(port, signal, expectedUrl) {
   let connection;
   let detach = () => {};
   let sessionId = '';
-  let roomResponseVerified = false;
-  let latestRoomRequest = '';
+  let verifiedRoomRequest = null;
+  let latestRoomRequest = null;
   try {
     while (!signal.aborted) {
       try {
@@ -38,33 +62,41 @@ async function monitorLoginConfirmation(port, signal) {
         if (!sessionId) {
           const { targetInfos = [] } = await connection.send('Target.getTargets');
           const target = targetInfos.find(
-            (item) => item.type === 'page' && /^https:\/\/[^/]*ctrip\.com\//.test(item.url)
+            (item) => item.type === 'page' && matchesConfirmationPage(item.url, expectedUrl)
           );
           if (target) {
             ({ sessionId } = await connection.send('Target.attachToTarget', {
               targetId: target.targetId,
               flatten: true
             }));
-            const requests = new Set();
             detach = connection.addListener((message) => {
               if (message.sessionId !== sessionId) return;
               const params = message.params || {};
               if (message.method === 'Network.requestWillBeSent' && params.type === 'Document') {
-                roomResponseVerified = false;
-                latestRoomRequest = '';
+                verifiedRoomRequest = null;
+                latestRoomRequest = null;
               }
               if (
                 message.method === 'Network.responseReceived' &&
-                /getHotelRoomList/.test(params.response?.url || '')
+                /getHotelRoomList/.test(params.response?.url || '') &&
+                matchesConfirmationPage(params.response.url)
               ) {
-                latestRoomRequest = params.requestId;
-                roomResponseVerified = false;
-                if (params.response.status === 200) requests.add(params.requestId);
+                verifiedRoomRequest = null;
+                latestRoomRequest =
+                  params.response.status === 200
+                    ? {
+                        id: params.requestId,
+                        loaderId: params.loaderId,
+                        frameId: params.frameId
+                      }
+                    : null;
               }
               if (
                 message.method === 'Network.loadingFinished' &&
-                requests.delete(params.requestId)
+                latestRoomRequest &&
+                latestRoomRequest.id === params.requestId
               ) {
+                const request = latestRoomRequest;
                 connection
                   .send('Network.getResponseBody', { requestId: params.requestId }, sessionId)
                   .then((body) => {
@@ -73,12 +105,14 @@ async function monitorLoginConfirmation(port, signal) {
                         ? Buffer.from(body.body, 'base64').toString('utf8')
                         : body.body
                     );
-                    if (params.requestId !== latestRoomRequest) return;
-                    roomResponseVerified =
+                    if (request !== latestRoomRequest) return;
+                    if (
                       Number(payload?.data?.htlSpiderActionErrorCode) !== 203 &&
                       collectRoomCandidatesFromPayload(payload, {}).some(
                         (room) => room.price > 0 && !room.price_locked
-                      );
+                      )
+                    )
+                      verifiedRoomRequest = request;
                   })
                   .catch(() => {});
               }
@@ -94,8 +128,21 @@ async function monitorLoginConfirmation(port, signal) {
             { signal }
           );
           const value = state.result?.value;
-          if (value?.userConfirmed && value.pageVerified && roomResponseVerified) {
-            return { userConfirmed: true, pageVerified: true, loginConfirmed: true };
+          if (
+            value?.userConfirmed &&
+            value.pageVerified &&
+            verifiedRoomRequest &&
+            matchesConfirmationPage(value.url, expectedUrl)
+          ) {
+            const request = verifiedRoomRequest;
+            const { frameTree } = await connection.send('Page.getFrameTree', {}, sessionId, {
+              signal
+            });
+            if (
+              request === verifiedRoomRequest &&
+              isConfirmedRoomDocument(request, frameTree?.frame, expectedUrl)
+            )
+              return { userConfirmed: true, pageVerified: true, loginConfirmed: true };
           }
         }
       } catch (_error) {
@@ -112,4 +159,4 @@ async function monitorLoginConfirmation(port, signal) {
   return { userConfirmed: false, pageVerified: false, loginConfirmed: false };
 }
 
-module.exports = { monitorLoginConfirmation };
+module.exports = { monitorLoginConfirmation, matchesConfirmationPage, isConfirmedRoomDocument };

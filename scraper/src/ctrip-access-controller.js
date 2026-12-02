@@ -3,6 +3,7 @@ const path = require('path');
 const crypto = require('crypto');
 
 const POLICY_VERSION = 'browser-first-v1';
+const MAX_DATE_MS = 8640000000000000;
 const controllers = new Map();
 
 function abortError() {
@@ -35,17 +36,23 @@ function waitForRecovery(promise, signal) {
       reject(abortError());
     };
     signal.addEventListener('abort', cancel, { once: true });
-    promise.then(() => {
-      signal.removeEventListener('abort', cancel);
-      resolve();
-    }, reject);
+    promise.then(
+      () => {
+        signal.removeEventListener('abort', cancel);
+        resolve();
+      },
+      (error) => {
+        signal.removeEventListener('abort', cancel);
+        reject(error);
+      }
+    );
   });
 }
 
 function retryAfterMs(headers = {}, now = Date.now()) {
   const value = Object.entries(headers).find(([key]) => key.toLowerCase() === 'retry-after')?.[1];
   if (value === undefined || String(value).trim() === '') return null;
-  if (/^\d+$/.test(String(value).trim())) return Number(value) * 1000;
+  if (/^\d+$/.test(String(value).trim())) return Math.min(Number(value) * 1000, MAX_DATE_MS - now);
   if (!/GMT$/i.test(String(value).trim())) return null;
   const date = Date.parse(value);
   return Number.isFinite(date) ? Math.max(0, date - now) : null;
@@ -67,7 +74,7 @@ function classifyAccessIssue(
     httpStatus: Number(httpStatus) || null,
     businessCode: Number(businessCode) || null,
     detectedAt: new Date(now).toISOString(),
-    resumeAt: kind === 'rate_limited' ? now + (retryAfterMs(headers, now) ?? 60000) : null,
+    resumeAt: Number(httpStatus) === 429 ? now + (retryAfterMs(headers, now) ?? 60000) : null,
     requiresUserAction: kind !== 'rate_limited'
   };
 }
@@ -76,7 +83,9 @@ function accessError(issue) {
   const messages = {
     risk_control: '携程要求验证，已暂停自动采集。请人工处理后明确确认恢复。',
     access_denied: '携程拒绝访问，已停止自动重试。',
-    rate_limited: '携程请求限流，采集正在等待允许恢复时间。',
+    rate_limited: issue.requiresUserAction
+      ? '携程限流后尚未恢复，任务已暂停。请在冷却期结束后人工确认房价。'
+      : '携程请求限流，采集正在等待允许恢复时间。',
     login_required: '携程登录状态需要确认；关闭浏览器不会自动恢复任务。'
   };
   return Object.assign(new Error(messages[issue.kind] || '采集已暂停'), {
@@ -94,6 +103,7 @@ class CtripAccessController {
     this.random = random;
     this.listeners = new Set();
     this.issue = null;
+    this.rateLimitUntil = null;
     this.probing = false;
     this.recoveryListeners = new Set();
     this.epoch = 0;
@@ -112,6 +122,7 @@ class CtripAccessController {
       // An unreadable state must not silently clear an access restriction.
       const saved = JSON.parse(fs.readFileSync(statePath, 'utf8'));
       this.issue = saved.accessIssue || null;
+      this.rateLimitUntil = saved.rateLimitUntil ?? this.issue?.resumeAt ?? null;
       if (this.issue?.probeAttempted) this.issue.requiresUserAction = true;
       this.epoch = Number(saved.epoch) || 0;
     }
@@ -123,7 +134,11 @@ class CtripAccessController {
     const temporary = `${this.statePath}.${process.pid}.tmp`;
     fs.writeFileSync(
       temporary,
-      JSON.stringify({ accessIssue: this.issue, epoch: this.epoch }),
+      JSON.stringify({
+        accessIssue: this.issue,
+        rateLimitUntil: this.rateLimitUntil,
+        epoch: this.epoch
+      }),
       'utf8'
     );
     fs.renameSync(temporary, this.statePath);
@@ -131,14 +146,36 @@ class CtripAccessController {
 
   report(signal) {
     const issue = classifyAccessIssue(signal, this.now());
-    if (!issue) return null;
-    if (this.issue?.requiresUserAction) return this.issue;
-    if (this.probing || this.issue?.probeAttempted) issue.requiresUserAction = true;
-    this.issue = issue;
+    return issue && this.recordIssue(issue);
+  }
+
+  recordIssue(issue) {
+    if (issue.resumeAt != null) {
+      this.rateLimitUntil = Math.max(this.rateLimitUntil ?? issue.resumeAt, issue.resumeAt);
+    }
+    const previous = this.issue;
+    if (
+      previous?.requiresUserAction &&
+      (previous.kind !== 'rate_limited' || issue.kind === 'rate_limited')
+    ) {
+      if (previous.resumeAt === this.rateLimitUntil) return previous;
+      issue = previous;
+    }
+    const activeIssue = {
+      ...issue,
+      resumeAt: this.rateLimitUntil,
+      requiresUserAction: Boolean(
+        issue.requiresUserAction ||
+        previous?.requiresUserAction ||
+        this.probing ||
+        previous?.probeAttempted
+      )
+    };
+    this.issue = activeIssue;
     this.metrics.pauses += 1;
     this.persist();
-    for (const listener of this.listeners) listener(issue);
-    return issue;
+    for (const listener of this.listeners) listener(activeIssue);
+    return activeIssue;
   }
 
   assertAllowed() {
@@ -159,13 +196,41 @@ class CtripAccessController {
   }
 
   confirmRecovery({ userConfirmed = false, pageVerified = false } = {}) {
-    if (!userConfirmed || !pageVerified) return false;
-    this.issue = null;
+    if (!userConfirmed || !pageVerified || this.probing) return false;
+    // Confirmation addresses the manual restriction. Only a successful probe clears a 429.
+    const previous = this.issue;
+    this.issue =
+      this.rateLimitUntil === null
+        ? null
+        : {
+            ...classifyAccessIssue({ httpStatus: 429, source: 'server_cooldown' }, this.now()),
+            resumeAt: this.rateLimitUntil
+          };
     this.epoch += 1;
-    this.metrics.recoveries += 1;
-    for (const listener of this.recoveryListeners) listener();
-    this.persist();
+    try {
+      this.persist();
+    } catch (error) {
+      this.issue = previous;
+      this.epoch -= 1;
+      throw error;
+    }
+    if (!this.issue) {
+      this.metrics.recoveries += 1;
+      for (const listener of this.recoveryListeners) listener();
+    }
     return true;
+  }
+
+  async waitForInteractiveVisit(signal) {
+    for (;;) {
+      if (signal?.aborted) throw abortError();
+      if (this.probing) {
+        await waitForRecovery(this.probeDone, signal);
+        continue;
+      }
+      if (this.rateLimitUntil === null || this.now() >= this.rateLimitUntil) return;
+      await this.sleep(Math.min(60000, this.rateLimitUntil - this.now()), signal);
+    }
   }
 
   async run(operation, { signal } = {}) {
@@ -198,17 +263,23 @@ class CtripAccessController {
           this.now() - Math.max(started, this.cooldownAccountedThrough || started)
         );
         this.cooldownAccountedThrough = this.now();
+        if (signal?.aborted) throw abortError();
         if (this.issue !== pending) continue;
         if (this.probing) throw accessError(pending);
+        // Persist before taking the probe lock: a disk error must not strand waiters.
+        pending.probeAttempted = true;
+        try {
+          this.persist();
+        } catch (error) {
+          pending.requiresUserAction = true;
+          throw error;
+        }
         this.probing = true;
         this.probeDone = new Promise((resolve) => {
           this.resolveProbe = resolve;
         });
         probeIssue = pending;
         rateRetried = true;
-        // Other callers stay blocked while this operation owns the one recovery probe.
-        pending.probeAttempted = true;
-        this.persist();
         this.issue = null;
       }
       const recoveriesBefore = this.metrics.recoveries;
@@ -218,15 +289,30 @@ class CtripAccessController {
       const unsubscribe = this.subscribe((issue) => abort.abort(accessError(issue)));
       try {
         const value = await operation(abort.signal);
+        // Some browser operations complete despite cancellation; discard that result.
+        if (signal?.aborted) throw abortError();
+        if (abort.signal.aborted) throw abort.signal.reason || abortError();
         this.assertAllowed();
         if (rateRetried) {
+          this.rateLimitUntil = null;
+          this.persist();
           this.metrics.recoveries += 1;
           for (const listener of this.recoveryListeners) listener();
-          this.persist();
         }
         return value;
       } catch (error) {
         if (signal?.aborted) throw abortError();
+        if (error.status) {
+          this.report({
+            httpStatus: error.status,
+            source: 'http',
+            headers:
+              error.headers ||
+              (Number.isFinite(error.retryAfterMs)
+                ? { 'Retry-After': String(Math.ceil(error.retryAfterMs / 1000)) }
+                : {})
+          });
+        }
         if (this.probing && !rateRetried) {
           await waitForRecovery(this.probeDone, signal);
           continue;
@@ -237,17 +323,7 @@ class CtripAccessController {
           this.metrics.recoveries > recoveriesBefore
         )
           continue;
-        if (!this.issue && error.accessIssue) this.issue = error.accessIssue;
-        if (!this.issue)
-          this.report({
-            httpStatus: error.status,
-            source: 'http',
-            headers:
-              error.headers ||
-              (Number.isFinite(error.retryAfterMs)
-                ? { 'Retry-After': String(Math.ceil(error.retryAfterMs / 1000)) }
-                : {})
-          });
+        if (!this.issue && error.accessIssue) this.recordIssue(error.accessIssue);
         if (this.issue) {
           if (this.issue.kind === 'rate_limited' && !this.issue.requiresUserAction && !rateRetried)
             continue;
@@ -268,12 +344,16 @@ class CtripAccessController {
         unsubscribe();
         signal?.removeEventListener('abort', cancel);
         if (rateRetried) {
-          if (signal?.aborted && !this.issue) {
-            this.issue = { ...probeIssue, requiresUserAction: true };
-            this.persist();
+          try {
+            if (signal?.aborted && !this.issue) {
+              this.issue = { ...probeIssue, requiresUserAction: true };
+              this.persist();
+            }
+          } finally {
+            this.probing = false;
+            this.resolveProbe?.();
+            this.resolveProbe = null;
           }
-          this.probing = false;
-          this.resolveProbe?.();
         }
       }
     }

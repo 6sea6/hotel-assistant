@@ -1,4 +1,10 @@
-const { waitForStableCount } = require('../cdp-utils');
+const {
+  deriveStandardRoomType,
+  doesRoomTypeStrictlyMatch,
+  selectMatchingRooms
+} = require('../room-logic');
+const { evaluateInSession, waitForStableCount } = require('../cdp-utils');
+const { assertCapturedDetailUrl } = require('./target-reuse');
 const { logEdgeDebug = () => {} } = require('./debug');
 const {
   getEdgeNetworkWaitCount,
@@ -176,12 +182,13 @@ async function runEdgeTargetCapture({
     const navigatePhase = perf.phase('edge_navigate', { url, captureMethod, targetMode });
     let navigateSignal = null;
     try {
-      await connection.send(
+      const navigation = await connection.send(
         'Page.navigate',
         { url },
         sessionId,
         buildCdpSendOptions(signal, EDGE_CDP_COMMAND_TIMEOUT_MS)
       );
+      networkTracker.bindNavigation(navigation);
       navigateSignal = await waitForEdgeNavigateSignal({
         connection,
         sessionId,
@@ -216,6 +223,10 @@ async function runEdgeTargetCapture({
       signal
     });
     await notifyLoginPromptIfDetected('edge_page_ready');
+    assertCapturedDetailUrl(
+      await evaluateInSession(connection, sessionId, 'location.href', { signal }),
+      url
+    );
 
     const getReadableRoomResponseCount = () =>
       [...roomRequestMeta.values()].filter((meta) =>
@@ -256,6 +267,25 @@ async function runEdgeTargetCapture({
         getTrackedUrlCount: () => trackedUrls.size,
         getRoomTrackedUrlCount: () => roomRequestMeta.size,
         getReadableRoomResponseCount,
+        getRoomTarget: () => {
+          const title = template?.room_type || template?.roomType || '';
+          if (!title) return {};
+          const names = roomBlocks
+            .filter((room) => doesRoomTypeStrictlyMatch(room, template))
+            .flatMap((room) => [room.original_title, room.title])
+            .filter(Boolean);
+          return {
+            type: deriveStandardRoomType({ title }) || title,
+            names: [...new Set([title, ...names])],
+            pricedNames: [
+              ...new Set(
+                selectMatchingRooms(roomBlocks, template, matchingOptions)
+                  .map((room) => room.original_title || room.title)
+                  .filter(Boolean)
+              )
+            ]
+          };
+        },
         beforeSettleStep: parseReadableResponses,
         isCaptureComplete: () => Boolean(earlyParseStats?.fastPathComplete),
         signal

@@ -49,13 +49,14 @@ function normalizeListUrlForCache(listUrl) {
   }
 }
 
-function buildListCandidateCacheKey(listUrl, template = {}, rawFilters = {}) {
+function buildListCandidateCacheKey(listUrl, template, rawFilters, excludedDetailUrls) {
   return JSON.stringify({
     listUrl: normalizeListUrlForCache(listUrl),
     checkIn: template.check_in_date || template.checkIn || '',
     checkOut: template.check_out_date || template.checkOut || '',
     roomCount: Number(template.room_count || template.roomCount || 0),
-    filters: normalizeListPageFilterOptions(rawFilters)
+    filters: normalizeListPageFilterOptions(rawFilters),
+    excludedDetailUrls: [...(excludedDetailUrls || [])].sort()
   });
 }
 
@@ -106,7 +107,12 @@ async function collectHotelListCandidates(listUrl, template = {}, rawFilters = {
   const cacheTtlMs = normalizeListCacheTtlMs(options.listCandidateCacheTtlMs);
   const cacheEnabled = options.listCandidateCache !== false && cacheTtlMs > 0;
   const now = Date.now();
-  const cacheKey = buildListCandidateCacheKey(listUrl, template, rawFilters);
+  const cacheKey = buildListCandidateCacheKey(
+    listUrl,
+    template,
+    rawFilters,
+    options.excludedDetailUrls
+  );
   if (cacheEnabled) {
     clearExpiredListCandidateCache(now);
     const cached = listCandidateCache.get(cacheKey);
@@ -202,6 +208,12 @@ async function expandCtripHotelInputs(rawInput = {}, template = {}, rawFilters =
   const listResults = [];
   const skipped = [];
   const seenDetailUrls = new Set();
+  // Explicit details belong to the user's input even when their list occurs first.
+  const excludedDetailUrls = new Set(
+    urls
+      .filter((url) => classifyCtripHotelUrl(url).type === 'detail')
+      .map((url) => buildDetailInput(url, template).url)
+  );
   const filters = normalizeListPageFilterOptions(rawFilters);
   const ctripUrlFilterSettings = pickCtripUrlFilterSettings(rawInput);
   const performance = {
@@ -213,10 +225,11 @@ async function expandCtripHotelInputs(rawInput = {}, template = {}, rawFilters =
 
   const addDetail = (detail) => {
     if (!detail.url || seenDetailUrls.has(detail.url)) {
-      return;
+      return false;
     }
     seenDetailUrls.add(detail.url);
     details.push(detail);
+    return true;
   };
 
   for (const url of urls) {
@@ -234,6 +247,11 @@ async function expandCtripHotelInputs(rawInput = {}, template = {}, rawFilters =
       continue;
     }
 
+    const remainingTarget = filters.desiredHotelCount - selectedFromLists;
+    if (remainingTarget <= 0) {
+      skipped.push({ url, reason: 'desired_hotel_count_reached' });
+      continue;
+    }
     const effectiveListUrl = ctripUrlFilterSettings
       ? buildCtripListUrl(url, ctripUrlFilterSettings)
       : url;
@@ -243,9 +261,8 @@ async function expandCtripHotelInputs(rawInput = {}, template = {}, rawFilters =
     } catch (_error) {
       effectiveListFilters = '';
     }
-    const remainingTarget = Math.max(1, filters.desiredHotelCount - selectedFromLists);
     const listStartedAt = Date.now();
-    const listResult = await collectHotelListCandidates(
+    const collected = await collectHotelListCandidates(
       effectiveListUrl,
       template,
       {
@@ -253,8 +270,33 @@ async function expandCtripHotelInputs(rawInput = {}, template = {}, rawFilters =
         desiredHotelCount: remainingTarget,
         targetCount: remainingTarget
       },
-      options
+      { ...options, excludedDetailUrls }
     );
+    const selected = [];
+    const rejected = [...(collected.rejected || [])];
+    for (const candidate of collected.selected || []) {
+      const detail = buildDetailInput(
+        candidate.detailUrl || candidate.url,
+        template,
+        'list-prefilter',
+        candidate
+      );
+      if (!detail.url || excludedDetailUrls.has(detail.url)) {
+        rejected.push({ ...candidate, rejectReason: 'detail_already_requested' });
+      } else if (selected.length >= remainingTarget) {
+        rejected.push({ ...candidate, rejectReason: 'desired_hotel_count_reached' });
+      } else if (addDetail(detail)) {
+        excludedDetailUrls.add(detail.url);
+        selected.push(candidate);
+        selectedFromLists++;
+      }
+    }
+    const listResult = {
+      ...collected,
+      selected,
+      rejected,
+      detailUrls: selected.map((item) => item.detailUrl || item.url)
+    };
     const listDurationMs = durationSince(listStartedAt);
     performance.listCollectMs += listDurationMs;
     performance.lists.push({
@@ -269,18 +311,6 @@ async function expandCtripHotelInputs(rawInput = {}, template = {}, rawFilters =
       collector: listResult.performance || null
     });
     listResults.push(listResult);
-    selectedFromLists += listResult.selected.length;
-
-    for (const candidate of listResult.selected) {
-      addDetail(
-        buildDetailInput(
-          candidate.detailUrl || candidate.url,
-          template,
-          'list-prefilter',
-          candidate
-        )
-      );
-    }
   }
 
   const listCount = listResults.length;

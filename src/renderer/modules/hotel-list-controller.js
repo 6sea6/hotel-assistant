@@ -184,7 +184,14 @@ export function showHotelDetails(id) {
   content.push(getField('地址', hotel.address));
   content.push(getLinkField('网址', hotel.website));
   content.push(getField('总价格', hotel.total_price ? `¥${hotel.total_price}` : '-'));
-  content.push(getField('日均价格', hotel.daily_price ? `¥${hotel.daily_price}` : '-'));
+  content.push(
+    hotel.price_details?.basis === 'display_unknown'
+      ? getField(
+          '展示报价（口径待核对）',
+          `¥${hotel.price_details.current ?? hotel.daily_price ?? '-'}`
+        )
+      : getField('日均价格', hotel.daily_price ? `¥${hotel.daily_price}` : '-')
+  );
   content.push(getField('入住日期', hotel.check_in_date));
   content.push(getField('离店日期', hotel.check_out_date));
   content.push(getField('住宿天数', hotel.days));

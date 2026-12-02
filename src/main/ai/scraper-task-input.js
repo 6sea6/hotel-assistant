@@ -165,6 +165,16 @@ function buildScraperArgs(input, workDir) {
 function assertSafeWriteResult(result) {
   const pageSnapshot = result ? result.pageSnapshot || result.page_snapshot || {} : {};
   if (
+    (result?.eligibleHotels || []).some(
+      (hotel) =>
+        hotel.match_details?.status === 'partial' ||
+        hotel.dom_verification?.evidence?.matchStatus === 'partial' ||
+        hotel.dom_verification?.status === 'conflict'
+    )
+  ) {
+    return { ok: false, reason: '售卖方案含部分匹配或证据冲突，保留已有数据。' };
+  }
+  if (
     result?.accessIssue ||
     pageSnapshot.capture_complete === false ||
     pageSnapshot.spider_error_codes?.includes(203) ||
@@ -218,7 +228,17 @@ function assertSafeWriteResult(result) {
     };
   }
 
-  if (result.totalPrice === null || result.totalPrice === undefined || result.totalPrice === '') {
+  const hasPrice = [
+    result.totalPrice,
+    result.dailyPrice,
+    result.displayPrice,
+    ...(result.eligibleHotels || []).flatMap((hotel) => [
+      hotel.daily_price,
+      hotel.total_price,
+      hotel.price_details?.current
+    ])
+  ].some((value) => Number(value) > 0);
+  if (!hasPrice) {
     return {
       ok: false,
       reason: '未采集到有效价格，未写入。'

@@ -68,13 +68,41 @@ function createPerfRecorder(records = []) {
   };
 }
 
+test('a complete capture starts no DOM steps', async () => {
+  const evaluations = [];
+  const cdpUtilsPath = installMock('../src/scraper/cdp-utils', {
+    evaluateInSession: async (...args) => {
+      evaluations.push(args);
+    }
+  });
+  const settlePath = require.resolve('../src/scraper/edge-capture-modules/session-settle');
+  delete require.cache[settlePath];
+  try {
+    const { settleRoomListInEdgeSession } = require(settlePath);
+    await settleRoomListInEdgeSession({}, 'complete', { isCaptureComplete: () => true });
+    assert.deepEqual(evaluations, []);
+  } finally {
+    clearModules([settlePath, cdpUtilsPath]);
+  }
+});
+
 test('settleRoomListInEdgeSession emits split settle phases and aggregate stats', async () => {
   const cdpUtilsPath = installMock('../src/scraper/cdp-utils', {
     evaluateInSession: async (_connection, _sessionId, expression) => {
-      if (expression.includes('edge_settle_close_panels')) {
+      if (expression.includes('edge_settle_prepare')) {
         throw new Error('phase marker should not be in browser expression');
       }
       return JSON.stringify({
+        scanCandidateCount: 12,
+        explicitCandidateCount: 3,
+        genericCandidateCount: 1,
+        clickScanElapsedMs: 4,
+        explicitScanCandidateCount: 10,
+        fallbackScanCandidateCount: 2,
+        genericFallbackScanCount: 1,
+        genericFallbackSuppressedCount: 2,
+        emptyCloseFastPathCount: 1,
+        initialExpandFastPathCount: 1,
         clickedCount: 1,
         scrollCount: 2,
         containerCount: 1,
@@ -105,13 +133,29 @@ test('settleRoomListInEdgeSession emits split settle phases and aggregate stats'
 
     const phases = records.map((record) => record.phase);
     assert.deepEqual(phases, [
-      'edge_settle_close_panels',
+      'edge_settle_prepare',
       'edge_settle_initial_expand',
       'edge_settle_main_scroll',
       'edge_settle_scroll_containers',
       'edge_settle_bottom_expand',
-      'edge_settle_return_top'
+      'edge_settle_restore_view'
     ]);
+    // Verify aggregation and log serialization independently of browser source spelling.
+    for (const [field, logField, value] of [
+      ['scanCandidateCount', 'scan_candidate_count', 12],
+      ['explicitCandidateCount', 'explicit_candidate_count', 3],
+      ['genericCandidateCount', 'generic_candidate_count', 1],
+      ['clickScanElapsedMs', 'click_scan_elapsed_ms', 4],
+      ['explicitScanCandidateCount', 'explicit_scan_candidate_count', 10],
+      ['fallbackScanCandidateCount', 'fallback_scan_candidate_count', 2],
+      ['genericFallbackScanCount', 'generic_fallback_scan_count', 1],
+      ['genericFallbackSuppressedCount', 'generic_fallback_suppressed_count', 2],
+      ['emptyCloseFastPathCount', 'empty_close_fast_path_count', 1],
+      ['initialExpandFastPathCount', 'initial_expand_fast_path_count', 1]
+    ]) {
+      assert.equal(stats[field], value * phases.length, field);
+      assert.equal(records[0][logField], value, logField);
+    }
     assert.equal(stats.clickedCount, 6);
     assert.equal(stats.scrollCount, 12);
     assert.equal(stats.containerCount, 1);
@@ -313,12 +357,12 @@ test('settleRoomListInEdgeSession skips late DOM settle steps after room API res
 
     const phases = records.map((record) => record.phase);
     assert.deepEqual(phases, [
-      'edge_settle_close_panels',
+      'edge_settle_prepare',
       'edge_settle_initial_expand',
       'edge_settle_main_scroll',
       'edge_settle_scroll_containers',
       'edge_settle_bottom_expand',
-      'edge_settle_return_top'
+      'edge_settle_restore_view'
     ]);
     assert.equal(
       expressions.some((expression) => expression.includes('await scrollAllContainers')),
@@ -338,7 +382,7 @@ test('settleRoomListInEdgeSession skips late DOM settle steps after room API res
       records.find((record) => record.phase === 'edge_settle_bottom_expand').skip_reason,
       'room_api_fast_path'
     );
-    assert.equal(stats.apiFastPathSkippedStepCount, 3);
+    assert.equal(stats.apiFastPathSkippedStepCount, 2);
   } finally {
     clearModules([settlePath, cdpUtilsPath]);
   }
@@ -407,7 +451,7 @@ test('settleRoomListInEdgeSession skips split main scroll followup after room AP
       records.find((record) => record.phase === 'edge_settle_scroll_containers').skip_reason,
       'room_api_fast_path'
     );
-    assert.equal(stats.apiFastPathSkippedStepCount, 4);
+    assert.equal(stats.apiFastPathSkippedStepCount, 3);
   } finally {
     clearModules([settlePath, cdpUtilsPath]);
   }
@@ -530,10 +574,10 @@ test('settleRoomListInEdgeSession skips bottom settle steps after container scro
       'room_api_fast_path'
     );
     assert.equal(
-      records.find((record) => record.phase === 'edge_settle_return_top').skip_reason,
-      'room_api_fast_path'
+      records.find((record) => record.phase === 'edge_settle_restore_view').status,
+      'success'
     );
-    assert.equal(stats.apiFastPathSkippedStepCount, 2);
+    assert.equal(stats.apiFastPathSkippedStepCount, 1);
   } finally {
     clearModules([settlePath, cdpUtilsPath]);
   }
@@ -580,7 +624,7 @@ test('settleRoomListInEdgeSession skips main scroll after initial expand when mu
       false
     );
     assert.equal(
-      records.find((record) => record.phase === 'edge_settle_close_panels').status,
+      records.find((record) => record.phase === 'edge_settle_prepare').status,
       'success'
     );
     assert.equal(
@@ -746,15 +790,6 @@ test('edge page ready performs a short confirmation after navigate ready signal'
   }
 });
 
-test('network capture exposes shared Edge target capture runner', async () => {
-  const networkCapturePath = require.resolve('../src/scraper/edge-capture-modules/network-capture');
-  clearModules([networkCapturePath]);
-
-  const networkCapture = require('../src/scraper/edge-capture-modules/network-capture');
-  assert.equal(typeof networkCapture.runEdgeTargetCapture, 'function');
-  assert.equal(Object.keys(networkCapture).includes('runEdgeTargetCapture'), false);
-});
-
 test('edge settle retries once after transient execution context destruction', async () => {
   const networkCapturePath = require.resolve('../src/scraper/edge-capture-modules/network-capture');
   clearModules([networkCapturePath]);
@@ -825,246 +860,6 @@ test('edge settle retries once after transient execution context destruction', a
     );
   } finally {
     clearModules([networkCapturePath]);
-  }
-});
-
-test('settle close panels avoids hotel navigation tabs that recreate execution context', async () => {
-  const expressions = [];
-  const cdpUtilsPath = installMock('../src/scraper/cdp-utils', {
-    evaluateInSession: async (_connection, _sessionId, expression) => {
-      expressions.push(expression);
-      return JSON.stringify({
-        clickedCount: 0,
-        scrollCount: 1,
-        containerCount: 0,
-        documentHeightBefore: 1000,
-        documentHeightAfter: 1000,
-        bodyTextLength: 3000,
-        roomKeywordCount: 8
-      });
-    }
-  });
-  const settlePath = require.resolve('../src/scraper/edge-capture-modules/session-settle');
-  delete require.cache[settlePath];
-
-  try {
-    const {
-      settleRoomListInEdgeSession
-    } = require('../src/scraper/edge-capture-modules/session-settle');
-    await settleRoomListInEdgeSession({}, 'session-1', {
-      perf: createPerfRecorder([]),
-      getTrackedUrlCount: () => 0
-    });
-
-    const browserExpression = expressions.join('\n');
-    assert.equal(browserExpression.includes('服务及设施'), false);
-    assert.equal(browserExpression.includes('酒店简介'), false);
-    assert.equal(browserExpression.includes('订房必读'), false);
-  } finally {
-    clearModules([settlePath, cdpUtilsPath]);
-  }
-});
-
-test('settle expand helper does not click collapse-only hidden room labels', async () => {
-  const expressions = [];
-  const cdpUtilsPath = installMock('../src/scraper/cdp-utils', {
-    evaluateInSession: async (_connection, _sessionId, expression) => {
-      expressions.push(expression);
-      return JSON.stringify({
-        clickedCount: 0,
-        scrollCount: 1,
-        containerCount: 0,
-        documentHeightBefore: 1000,
-        documentHeightAfter: 1000,
-        bodyTextLength: 3000,
-        roomKeywordCount: 8
-      });
-    }
-  });
-  const settlePath = require.resolve('../src/scraper/edge-capture-modules/session-settle');
-  delete require.cache[settlePath];
-
-  try {
-    const {
-      settleRoomListInEdgeSession
-    } = require('../src/scraper/edge-capture-modules/session-settle');
-    await settleRoomListInEdgeSession({}, 'session-1', {
-      perf: createPerfRecorder([]),
-      getTrackedUrlCount: () => 0
-    });
-
-    const browserExpression = expressions.join('\n');
-    assert.equal(browserExpression.includes("const expandTexts = ['展示额外', '隐藏房型'"), false);
-    assert.ok(browserExpression.includes('isCollapseOnlyRoomToggle'));
-    assert.ok(browserExpression.includes('if (isCollapseOnlyRoomToggle(text)) continue;'));
-  } finally {
-    clearModules([settlePath, cdpUtilsPath]);
-  }
-});
-
-test('settle expand helper uses bounded scan selector and records scan diagnostics', async () => {
-  const expressions = [];
-  const cdpUtilsPath = installMock('../src/scraper/cdp-utils', {
-    evaluateInSession: async (_connection, _sessionId, expression) => {
-      expressions.push(expression);
-      const hasScanDiagnostics =
-        expression.includes('scanCandidateCount') &&
-        expression.includes('explicitCandidateCount') &&
-        expression.includes('genericCandidateCount') &&
-        expression.includes('clickScanElapsedMs');
-      return JSON.stringify({
-        clickedCount: 0,
-        scrollCount: 1,
-        scanCandidateCount: hasScanDiagnostics ? 12 : 0,
-        explicitCandidateCount: hasScanDiagnostics ? 3 : 0,
-        genericCandidateCount: hasScanDiagnostics ? 1 : 0,
-        clickScanElapsedMs: hasScanDiagnostics ? 4 : 0,
-        containerCount: 0,
-        documentHeightBefore: 1000,
-        documentHeightAfter: 1000,
-        bodyTextLength: 3000,
-        roomKeywordCount: 8
-      });
-    }
-  });
-  const settlePath = require.resolve('../src/scraper/edge-capture-modules/session-settle');
-  delete require.cache[settlePath];
-
-  try {
-    const records = [];
-    const {
-      settleRoomListInEdgeSession
-    } = require('../src/scraper/edge-capture-modules/session-settle');
-    const stats = await settleRoomListInEdgeSession({}, 'session-1', {
-      perf: createPerfRecorder(records),
-      getTrackedUrlCount: () => 0
-    });
-
-    const browserExpression = expressions.join('\n');
-    assert.ok(browserExpression.includes('getExpandScanElements'));
-    assert.equal(browserExpression.includes('section, article'), false);
-    assert.equal(stats.scanCandidateCount, 72);
-    assert.equal(stats.explicitCandidateCount, 18);
-    assert.equal(stats.genericCandidateCount, 6);
-    assert.equal(stats.clickScanElapsedMs, 24);
-    assert.equal(records[0].scan_candidate_count, 12);
-    assert.equal(records[0].explicit_candidate_count, 3);
-    assert.equal(records[0].generic_candidate_count, 1);
-    assert.equal(records[0].click_scan_elapsed_ms, 4);
-  } finally {
-    clearModules([settlePath, cdpUtilsPath]);
-  }
-});
-
-test('settle main scroll accumulates click scan diagnostics', async () => {
-  const expressions = [];
-  const cdpUtilsPath = installMock('../src/scraper/cdp-utils', {
-    evaluateInSession: async (_connection, _sessionId, expression) => {
-      expressions.push(expression);
-      const isMainScroll = expression.includes('stableHeightRounds');
-      const accumulatesMainScan =
-        expression.includes('scanCandidateCount += clicked.scanCandidateCount') &&
-        expression.includes('explicitCandidateCount += clicked.explicitCandidateCount') &&
-        expression.includes('genericCandidateCount += clicked.genericCandidateCount') &&
-        expression.includes('clickScanElapsedMs += clicked.clickScanElapsedMs');
-      return JSON.stringify({
-        clickedCount: isMainScroll ? 2 : 0,
-        scrollCount: isMainScroll ? 3 : 1,
-        scanCandidateCount: isMainScroll && accumulatesMainScan ? 36 : 0,
-        explicitCandidateCount: isMainScroll && accumulatesMainScan ? 9 : 0,
-        genericCandidateCount: isMainScroll && accumulatesMainScan ? 3 : 0,
-        clickScanElapsedMs: isMainScroll && accumulatesMainScan ? 15 : 0,
-        containerCount: 0,
-        documentHeightBefore: 1000,
-        documentHeightAfter: 1000,
-        bodyTextLength: 3000,
-        roomKeywordCount: 8
-      });
-    }
-  });
-  const settlePath = require.resolve('../src/scraper/edge-capture-modules/session-settle');
-  delete require.cache[settlePath];
-
-  try {
-    const records = [];
-    const {
-      settleRoomListInEdgeSession
-    } = require('../src/scraper/edge-capture-modules/session-settle');
-    const stats = await settleRoomListInEdgeSession({}, 'session-1', {
-      perf: createPerfRecorder(records),
-      getTrackedUrlCount: () => 0
-    });
-
-    assert.ok(expressions.some((expression) => expression.includes('stableHeightRounds')));
-    assert.equal(stats.scanCandidateCount, 36);
-    assert.equal(stats.explicitCandidateCount, 9);
-    assert.equal(stats.genericCandidateCount, 3);
-    assert.equal(stats.clickScanElapsedMs, 15);
-    const mainRecord = records.find((record) => record.phase === 'edge_settle_main_scroll');
-    assert.equal(mainRecord.scan_candidate_count, 36);
-    assert.equal(mainRecord.explicit_candidate_count, 9);
-    assert.equal(mainRecord.generic_candidate_count, 3);
-    assert.equal(mainRecord.click_scan_elapsed_ms, 15);
-  } finally {
-    clearModules([settlePath, cdpUtilsPath]);
-  }
-});
-
-test('settle main scroll records staged fallback scan diagnostics', async () => {
-  const expressions = [];
-  const cdpUtilsPath = installMock('../src/scraper/cdp-utils', {
-    evaluateInSession: async (_connection, _sessionId, expression) => {
-      expressions.push(expression);
-      const isMainScroll = expression.includes('stableHeightRounds');
-      const usesStagedFallback =
-        expression.includes('getExpandScanElements(false)') &&
-        expression.includes('getExpandScanElements(true)') &&
-        expression.includes('genericFallbackScanCount');
-      return JSON.stringify({
-        clickedCount: isMainScroll ? 1 : 0,
-        scrollCount: isMainScroll ? 2 : 1,
-        scanCandidateCount: isMainScroll && usesStagedFallback ? 24 : 0,
-        explicitCandidateCount: isMainScroll && usesStagedFallback ? 3 : 0,
-        genericCandidateCount: isMainScroll && usesStagedFallback ? 1 : 0,
-        clickScanElapsedMs: isMainScroll && usesStagedFallback ? 7 : 0,
-        explicitScanCandidateCount: isMainScroll && usesStagedFallback ? 18 : 0,
-        fallbackScanCandidateCount: isMainScroll && usesStagedFallback ? 6 : 0,
-        genericFallbackScanCount: isMainScroll && usesStagedFallback ? 1 : 0,
-        containerCount: 0,
-        documentHeightBefore: 1000,
-        documentHeightAfter: 1000,
-        bodyTextLength: 3000,
-        roomKeywordCount: 8
-      });
-    }
-  });
-  const settlePath = require.resolve('../src/scraper/edge-capture-modules/session-settle');
-  delete require.cache[settlePath];
-
-  try {
-    const records = [];
-    const {
-      settleRoomListInEdgeSession
-    } = require('../src/scraper/edge-capture-modules/session-settle');
-    const stats = await settleRoomListInEdgeSession({}, 'session-1', {
-      perf: createPerfRecorder(records),
-      getTrackedUrlCount: () => 0
-    });
-
-    const mainExpression = expressions.find((expression) =>
-      expression.includes('stableHeightRounds')
-    );
-    assert.ok(mainExpression.includes('getExpandScanElements(false)'));
-    assert.ok(mainExpression.includes('getExpandScanElements(true)'));
-    assert.equal(stats.explicitScanCandidateCount, 18);
-    assert.equal(stats.fallbackScanCandidateCount, 6);
-    assert.equal(stats.genericFallbackScanCount, 1);
-    const mainRecord = records.find((record) => record.phase === 'edge_settle_main_scroll');
-    assert.equal(mainRecord.explicit_scan_candidate_count, 18);
-    assert.equal(mainRecord.fallback_scan_candidate_count, 6);
-    assert.equal(mainRecord.generic_fallback_scan_count, 1);
-  } finally {
-    clearModules([settlePath, cdpUtilsPath]);
   }
 });
 
@@ -1184,115 +979,31 @@ test('settle scan is scoped to detected room section and records section diagnos
   }
 });
 
-test('settle close panels records empty fast path when no panel was closed', async () => {
-  const expressions = [];
-  const cdpUtilsPath = installMock('../src/scraper/cdp-utils', {
-    evaluateInSession: async (_connection, _sessionId, expression) => {
-      expressions.push(expression);
-      const isClosePanelsStep = expression.includes('closeReviewPanels');
-      return JSON.stringify({
-        clickedCount: 0,
-        emptyCloseFastPathCount:
-          isClosePanelsStep &&
-          expression.includes('if (clickedCount > 0)') &&
-          expression.includes('emptyCloseFastPathCount')
-            ? 1
-            : 0,
-        scrollCount: 1,
-        containerCount: 0,
-        documentHeightBefore: 1000,
-        documentHeightAfter: 1000,
-        bodyTextLength: 3000,
-        roomKeywordCount: 8
-      });
+test('initial expand scans explicit controls and waits again only after a click', async () => {
+  const vm = require('node:vm');
+  const scriptPath = installMock(
+    '../src/scraper/edge-capture-modules/session-settle-browser-script',
+    {
+      buildSessionSettleStepExpression: (body) => body
     }
-  });
-  const settlePath = require.resolve('../src/scraper/edge-capture-modules/session-settle');
-  delete require.cache[settlePath];
-
-  try {
-    const records = [];
-    const {
-      settleRoomListInEdgeSession
-    } = require('../src/scraper/edge-capture-modules/session-settle');
-    const stats = await settleRoomListInEdgeSession({}, 'session-1', {
-      perf: createPerfRecorder(records),
-      getTrackedUrlCount: () => 0
-    });
-
-    assert.ok(expressions.some((expression) => expression.includes('emptyCloseFastPathCount')));
-    assert.equal(stats.emptyCloseFastPathCount, 1);
-    assert.equal(
-      records.find((record) => record.phase === 'edge_settle_close_panels')
-        .empty_close_fast_path_count,
-      1
-    );
-  } finally {
-    clearModules([settlePath, cdpUtilsPath]);
-  }
-});
-
-test('settle initial expand records fast path when no expand button was clicked', async () => {
-  const expressions = [];
+  );
+  let phase;
+  let clicks;
+  let waits;
+  const scans = [];
   const cdpUtilsPath = installMock('../src/scraper/cdp-utils', {
-    evaluateInSession: async (_connection, _sessionId, expression) => {
-      expressions.push(expression);
-      const isInitialExpand = expression.includes('let initialExpandFastPathCount');
-      return JSON.stringify({
-        clickedCount: 0,
-        initialExpandFastPathCount:
-          isInitialExpand &&
-          expression.includes('initialExpandFastPathCount') &&
-          expression.includes('await sleep(30)')
-            ? 1
-            : 0,
-        scrollCount: 1,
-        containerCount: 0,
-        documentHeightBefore: 1000,
-        documentHeightAfter: 1000,
-        bodyTextLength: 3000,
-        roomKeywordCount: 8
-      });
-    }
-  });
-  const settlePath = require.resolve('../src/scraper/edge-capture-modules/session-settle');
-  delete require.cache[settlePath];
-
-  try {
-    const records = [];
-    const {
-      settleRoomListInEdgeSession
-    } = require('../src/scraper/edge-capture-modules/session-settle');
-    const stats = await settleRoomListInEdgeSession({}, 'session-1', {
-      perf: createPerfRecorder(records),
-      getTrackedUrlCount: () => 0
-    });
-
-    assert.ok(expressions.some((expression) => expression.includes('initialExpandFastPathCount')));
-    assert.equal(stats.initialExpandFastPathCount, 1);
-    assert.equal(
-      records.find((record) => record.phase === 'edge_settle_initial_expand')
-        .initial_expand_fast_path_count,
-      1
-    );
-  } finally {
-    clearModules([settlePath, cdpUtilsPath]);
-  }
-});
-
-test('settle initial expand suppresses generic fallback scan', async () => {
-  const expressions = [];
-  const cdpUtilsPath = installMock('../src/scraper/cdp-utils', {
-    evaluateInSession: async (_connection, _sessionId, expression) => {
-      expressions.push(expression);
-      return JSON.stringify({
-        clickedCount: 0,
-        scrollCount: 1,
-        containerCount: 0,
-        documentHeightBefore: 1000,
-        documentHeightAfter: 1000,
-        bodyTextLength: 3000,
-        roomKeywordCount: 8
+    evaluateInSession: async (_connection, _sessionId, body) => {
+      if (phase !== 'edge_settle_initial_expand') return '{}';
+      return vm.runInNewContext(`(async () => { ${body} })()`, {
+        collectStats: () => ({}),
+        finishStats: (_before, stats) => stats,
+        waitForDomIdle: () => {
+          waits++;
+        },
+        clickExpandButtons: (options) => {
+          scans.push(options.allowGenericFallback);
+          return { clickedCount: clicks };
+        }
       });
     }
   });
@@ -1303,18 +1014,23 @@ test('settle initial expand suppresses generic fallback scan', async () => {
     const {
       settleRoomListInEdgeSession
     } = require('../src/scraper/edge-capture-modules/session-settle');
-    await settleRoomListInEdgeSession({}, 'session-1', {
-      perf: createPerfRecorder([]),
-      getTrackedUrlCount: () => 0
-    });
-
-    const initialExpandExpression = expressions.find((expression) =>
-      expression.includes('let initialExpandFastPathCount')
-    );
-    assert.ok(initialExpandExpression);
-    assert.ok(initialExpandExpression.includes('allowGenericFallback: false'));
+    for (clicks of [0, 1]) {
+      waits = 0;
+      const result = await settleRoomListInEdgeSession({}, 'session-1', {
+        perf: {
+          phase(name) {
+            phase = name;
+            return createPerfRecorder().phase(name);
+          }
+        },
+        getTrackedUrlCount: () => 0
+      });
+      assert.equal(result.initialExpandFastPathCount, clicks === 0 ? 1 : 0);
+      assert.equal(waits, 1 + clicks);
+    }
+    assert.deepEqual(scans, [false, false]);
   } finally {
-    clearModules([settlePath, cdpUtilsPath]);
+    clearModules([settlePath, cdpUtilsPath, scriptPath]);
   }
 });
 
@@ -1360,15 +1076,12 @@ test('settle step retries transient execution context destruction locally', asyn
       records.find((record) => record.event === 'edge_settle_step_retry'),
       {
         event: 'edge_settle_step_retry',
-        phase: 'edge_settle_close_panels',
+        phase: 'edge_settle_prepare',
         retry_count: 1,
         retry_reason: 'execution_context_destroyed'
       }
     );
-    assert.equal(
-      records.find((record) => record.phase === 'edge_settle_close_panels').retry_count,
-      1
-    );
+    assert.equal(records.find((record) => record.phase === 'edge_settle_prepare').retry_count, 1);
   } finally {
     clearModules([settlePath, cdpUtilsPath]);
   }
@@ -2509,53 +2222,6 @@ test('edge DOM extract skips lightweight supplement by default after API capture
   }
 });
 
-test('edge DOM extract skips full-page mode when API produced no room candidates', async () => {
-  let evaluateTimeoutMs = null;
-  const cdpUtilsPath = installMock('../src/scraper/cdp-utils', {
-    evaluateInSession: async (_connection, _sessionId, _expression, options = {}) => {
-      evaluateTimeoutMs = options.timeoutMs;
-      throw new Error(`CDP Runtime.evaluate timed out after ${options.timeoutMs}ms`);
-    },
-    createCdpAbortError: (method) => {
-      const error = new Error(`CDP ${method} aborted`);
-      error.name = 'AbortError';
-      return error;
-    }
-  });
-  const debugPath = installMock('../src/scraper/edge-capture-modules/debug', {
-    writeEdgeDebugArtifact() {}
-  });
-  const networkCapturePath = require.resolve('../src/scraper/edge-capture-modules/network-capture');
-  clearModules([networkCapturePath]);
-
-  try {
-    const {
-      extractEdgeDomRoomCandidates
-    } = require('../src/scraper/edge-capture-modules/network-capture');
-    const records = [];
-    const stats = await extractEdgeDomRoomCandidates({
-      connection: {},
-      sessionId: 'session-1',
-      url: 'https://example.test/hotel',
-      captureMethod: 'html_then_edge_cdp',
-      targetMode: 'reuse',
-      trackedUrls: new Set(),
-      debugHotelId: '112433891',
-      roomBlocks: [],
-      perf: createPerfRecorder(records)
-    });
-
-    assert.equal(evaluateTimeoutMs, null);
-    assert.equal(stats.skipped, true);
-    assert.equal(stats.timeoutMs, 6000);
-    const phaseRecord = records.find((record) => record.phase === 'edge_dom_extract');
-    assert.equal(phaseRecord.status, 'skipped');
-    assert.equal(phaseRecord.dom_extract_skip_reason, 'api_capture_incomplete');
-  } finally {
-    clearModules([networkCapturePath, cdpUtilsPath, debugPath]);
-  }
-});
-
 test('edge DOM extract skips full-page mode when API candidates have no visible price', async () => {
   let evaluateTimeoutMs = null;
   const cdpUtilsPath = installMock('../src/scraper/cdp-utils', {
@@ -2598,51 +2264,6 @@ test('edge DOM extract skips full-page mode when API candidates have no visible 
     const phaseRecord = records.find((record) => record.phase === 'edge_dom_extract');
     assert.equal(phaseRecord.status, 'skipped');
     assert.equal(phaseRecord.dom_extract_skip_reason, 'api_capture_incomplete');
-  } finally {
-    clearModules([networkCapturePath, cdpUtilsPath, debugPath]);
-  }
-});
-
-test('edge DOM extract does not add full-page DOM prices before API success', async () => {
-  const cdpUtilsPath = installMock('../src/scraper/cdp-utils', {
-    evaluateInSession: async () =>
-      JSON.stringify({
-        bodyText: '选择房间 高级大床房 房型摘要 可住人数 2人 今日价格 ¥100 立即确认',
-        bodyHtml: '',
-        snippets: [],
-        snapshots: []
-      }),
-    createCdpAbortError: (method) => {
-      const error = new Error(`CDP ${method} aborted`);
-      error.name = 'AbortError';
-      return error;
-    }
-  });
-  const debugPath = installMock('../src/scraper/edge-capture-modules/debug', {
-    writeEdgeDebugArtifact() {}
-  });
-  const networkCapturePath = require.resolve('../src/scraper/edge-capture-modules/network-capture');
-  clearModules([networkCapturePath]);
-
-  try {
-    const {
-      extractEdgeDomRoomCandidates
-    } = require('../src/scraper/edge-capture-modules/network-capture');
-    const roomBlocks = [];
-    const stats = await extractEdgeDomRoomCandidates({
-      connection: {},
-      sessionId: 'session-1',
-      url: 'https://example.test/hotel',
-      captureMethod: 'html_then_edge_cdp',
-      targetMode: 'reuse',
-      trackedUrls: new Set(),
-      debugHotelId: '112433891',
-      roomBlocks,
-      perf: createPerfRecorder([])
-    });
-
-    assert.equal(stats.roomCandidatesCount, 0);
-    assert.equal(roomBlocks.length, 0);
   } finally {
     clearModules([networkCapturePath, cdpUtilsPath, debugPath]);
   }

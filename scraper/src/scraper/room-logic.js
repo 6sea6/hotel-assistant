@@ -10,12 +10,37 @@ const {
   deriveRoomTypeFromStructuredBed
 } = require('./room-type-rules');
 
-function pickLowestPositiveNumber(...values) {
-  const candidates = values
-    .map((value) => toNumber(value))
-    .filter((value) => value !== null && value > 0);
-
-  return candidates.length > 0 ? Math.min(...candidates) : null;
+function buildRoomDedupeKey(room) {
+  const plan = room.sale_plan || {};
+  const match = room.match_details || {};
+  const explicitIdentity = plan.saleRoomId && plan.physicalRoomId;
+  // A physical room or cancellation category alone is never a rate-plan identity.
+  return JSON.stringify([
+    explicitIdentity
+      ? [plan.physicalRoomId, plan.saleRoomId, plan.rateKey || '']
+      : [room.source || '', room.original_title || room.title, room.raw || room.text || ''],
+    Number(room.occupancy) || 0,
+    room.cancelPolicy || '',
+    room.windowStatus || '',
+    plan.breakfast || '',
+    plan.payment || '',
+    plan.cancellation || null,
+    match.status || 'unknown',
+    match.partition || '',
+    room.price_details?.basis || 'legacy_display',
+    room.price_details?.currency || '',
+    room.price_details?.conditions || [],
+    room.query_context
+      ? [
+          room.query_context.check_in,
+          room.query_context.check_out,
+          room.query_context.adults,
+          room.query_context.rooms,
+          room.query_context.children,
+          room.query_context.url
+        ]
+      : null
+  ]);
 }
 
 function classifyCancelPolicy(cancelPolicy) {
@@ -39,64 +64,23 @@ function shouldCollectRoomByCancelPolicy(cancelPolicy) {
 
 function mergeRoomCandidates(roomBlocks) {
   const grouped = new Map();
-
   for (const room of roomBlocks) {
-    const cancelType = classifyCancelPolicy(room.cancelPolicy);
-    const key = `${room.title}-${room.occupancy || ''}-${cancelType}-${room.source || ''}`;
+    const key = buildRoomDedupeKey(room);
     const existing = grouped.get(key);
-    if (!existing) {
+    const incomingPrice = toNumber(room.price);
+    const existingPrice = toNumber(existing && existing.price);
+    if (
+      !existing ||
+      (incomingPrice > 0 &&
+        (existingPrice === null || existingPrice <= 0 || incomingPrice < existingPrice))
+    ) {
+      // Choose one complete observation. Never attach a higher-price plan's raw,
+      // breakfast, total or cancellation deadline to a lower-price observation.
       grouped.set(key, {
         ...room,
-        prices: Array.isArray(room.prices)
-          ? [...room.prices]
-          : room.price !== null
-            ? [room.price]
-            : [],
-        cancelPolicyType: cancelType
+        prices: incomingPrice > 0 ? [incomingPrice] : [],
+        cancelPolicyType: classifyCancelPolicy(room.cancelPolicy)
       });
-      continue;
-    }
-
-    const mergedPrices = [
-      ...new Set(
-        [...(existing.prices || []), ...(room.prices || []), existing.price, room.price].filter(
-          (value) => value !== null
-        )
-      )
-    ].sort((left, right) => left - right);
-
-    existing.prices = mergedPrices;
-    existing.price = mergedPrices.length > 0 ? mergedPrices[0] : existing.price;
-    existing.price_locked =
-      mergedPrices.length === 0 && (existing.price_locked || room.price_locked);
-    existing.total_price = pickFirst(
-      pickLowestPositiveNumber(existing.total_price, room.total_price),
-      existing.total_price,
-      room.total_price
-    );
-    const incomingCancelType = classifyCancelPolicy(room.cancelPolicy);
-    const priority = {
-      free_cancellable: 4,
-      partial_cancellable: 3,
-      unknown: 2,
-      non_cancellable: 1
-    };
-    if ((priority[incomingCancelType] || 0) > (priority[existing.cancelPolicyType || 0] || 0)) {
-      existing.cancelPolicy = room.cancelPolicy;
-      existing.cancelPolicyType = incomingCancelType;
-    }
-    if ((!existing.area || existing.area === '') && room.area) {
-      existing.area = room.area;
-    }
-    if (!existing.standard_title && room.standard_title) {
-      existing.standard_title = room.standard_title;
-    }
-    if (!existing.original_title && room.original_title) {
-      existing.original_title = room.original_title;
-    }
-    if ((!existing.raw || existing.raw.length < room.raw.length) && room.raw) {
-      existing.raw = room.raw;
-      existing.text = room.text;
     }
   }
 
@@ -281,7 +265,7 @@ function rankRoomMatch(room, template) {
 }
 
 function selectBestRoom(roomBlocks, template, options = {}) {
-  const rooms = Array.isArray(roomBlocks) ? roomBlocks : [];
+  const rooms = (Array.isArray(roomBlocks) ? roomBlocks : []).filter(isEligibleMatchEvidence);
   if (rooms.length === 0) {
     return null;
   }
@@ -307,8 +291,8 @@ function selectBestRoom(roomBlocks, template, options = {}) {
       if (right.score !== left.score) {
         return right.score - left.score;
       }
-      const leftPrice = left.room.price ?? Number.MAX_SAFE_INTEGER;
-      const rightPrice = right.room.price ?? Number.MAX_SAFE_INTEGER;
+      const leftPrice = getComparableRoomPrice(left.room);
+      const rightPrice = getComparableRoomPrice(right.room);
       return leftPrice - rightPrice;
     })[0].room;
 }
@@ -348,6 +332,8 @@ function isAllowedOccupancy(room, desiredOccupancy, options = {}) {
 }
 
 const REJECT_REASON_TEXT = {
+  partial_match: '页面或接口标记为部分匹配，不能作为完全符合查询的方案。',
+  dom_conflict: '方案的接口与可见页面证据冲突，待人工复核。',
   missing_standard_room_type: '房型名称无法标准化，无法匹配模板房型规则。',
   price_missing_or_locked: '价格缺失或需要登录/解锁后才显示价格。',
   no_effective_window: '房型窗户信息不符合当前筛选规则。',
@@ -358,9 +344,19 @@ const REJECT_REASON_TEXT = {
   score_below_threshold: '房型匹配分数低于当前规则。'
 };
 
-function buildRoomDedupeKey(room) {
-  const cancelType = classifyCancelPolicy(room.cancelPolicy);
-  return `${normalizeText(room.original_title || room.title)}-${normalizeText(room.standard_title)}-${room.price}-${Number(room.occupancy) || 0}-${cancelType}`;
+function isEligibleMatchEvidence(room) {
+  return (
+    room.match_details?.status !== 'partial' &&
+    room.dom_verification?.evidence?.matchStatus !== 'partial' &&
+    room.match_details?.partition !== 'compensatedRooms.roomList' &&
+    room.dom_verification?.status !== 'conflict'
+  );
+}
+
+function getComparableRoomPrice(room) {
+  return room.price_details?.basis === 'display_unknown'
+    ? Number.MAX_SAFE_INTEGER
+    : (room.price ?? Number.MAX_SAFE_INTEGER);
 }
 
 function createRoomEvaluation(room, template, options, seen) {
@@ -382,6 +378,13 @@ function createRoomEvaluation(room, template, options, seen) {
     reasonCode,
     evidenceFields
   });
+
+  if (room.dom_verification?.status === 'conflict') {
+    return reject('dom_conflict', 'rejected', ['dom_verification']);
+  }
+  if (!isEligibleMatchEvidence(room)) {
+    return reject('partial_match', 'rejected', ['match_details']);
+  }
 
   if (!normalizeText(room.standard_title)) {
     return reject('missing_standard_room_type', 'rejected', ['title', 'standard_title']);
@@ -427,8 +430,8 @@ function buildRoomSelectionDiagnostics(roomBlocks, template, options = {}) {
       if (right.score !== left.score) {
         return right.score - left.score;
       }
-      const leftPrice = left.room.price ?? Number.MAX_SAFE_INTEGER;
-      const rightPrice = right.room.price ?? Number.MAX_SAFE_INTEGER;
+      const leftPrice = getComparableRoomPrice(left.room);
+      const rightPrice = getComparableRoomPrice(right.room);
       return leftPrice - rightPrice;
     });
 
@@ -450,6 +453,7 @@ function selectMatchingRooms(roomBlocks, template, options = {}) {
 }
 
 module.exports = {
+  buildRoomDedupeKey,
   buildRoomSelectionDiagnostics,
   classifyCancelPolicy,
   deriveStandardRoomType,

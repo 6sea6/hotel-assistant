@@ -29,8 +29,7 @@ function getLoginRequiredSignal(result = {}) {
   return {
     detected: true,
     reason:
-      pageSnapshot.login_reason ||
-      '检测到携程页面显示“登录看低价/解锁优惠”，当前登录态可能已失效。'
+      pageSnapshot.login_reason || '检测到携程页面显示“登录看低价/解锁优惠”，当前登录态可能已失效。'
   };
 }
 
@@ -58,8 +57,16 @@ function getVisibleLoginRetryNeed(result = {}) {
     };
   }
 
-  const totalPriceMissing =
-    result.totalPrice === null || result.totalPrice === undefined || result.totalPrice === '';
+  const totalPriceMissing = ![
+    result.totalPrice,
+    result.dailyPrice,
+    result.displayPrice,
+    ...(result.eligibleHotels || []).flatMap((hotel) => [
+      hotel.daily_price,
+      hotel.total_price,
+      hotel.price_details?.current
+    ])
+  ].some((value) => Number(value) > 0);
   const lockedPrice = hasLockedPriceSignal(result);
 
   if (lockedPrice && totalPriceMissing) {

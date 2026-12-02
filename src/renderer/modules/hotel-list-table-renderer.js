@@ -21,7 +21,12 @@ export function createHotelListRow(hotel, index) {
   row.dataset.id = hotelIdText;
   state.renderedHotelNodeMap?.set(getSelectionKey(hotel.id), row);
 
-  const dailyPrice = hotel.daily_price ? `¥${hotel.daily_price}` : '-';
+  const dailyPrice =
+    hotel.price_details?.basis === 'display_unknown'
+      ? `展示价 ¥${escapeHtml(hotel.price_details.current ?? hotel.daily_price ?? '-')}（口径待核对）`
+      : hotel.daily_price
+        ? `¥${hotel.daily_price}`
+        : '-';
   const totalPrice = hotel.total_price ? `¥${hotel.total_price}` : '-';
   const score = hotel.ctrip_score ? hotel.ctrip_score.toFixed(1) : '-';
   const distance = hasDisplayValue(hotel.distance) ? `${hotel.distance}km` : '-';

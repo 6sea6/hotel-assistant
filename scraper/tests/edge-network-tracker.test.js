@@ -35,11 +35,14 @@ test('edge network response tracker records inspectable room responses for one s
   const tracker = createEdgeNetworkResponseTracker({ connection, sessionId: 'session-1' });
 
   tracker.attach();
+  tracker.bindNavigation({ frameId: 'main', loaderId: 'doc' });
   connection.emit({
     sessionId: 'session-1',
     method: 'Network.responseReceived',
     params: {
       requestId: 'room-1',
+      frameId: 'main',
+      loaderId: 'doc',
       response: {
         url: 'https://m.ctrip.com/restapi/soa2/30103/getHotelRoomList',
         mimeType: 'application/json'
@@ -51,6 +54,8 @@ test('edge network response tracker records inspectable room responses for one s
     method: 'Network.responseReceived',
     params: {
       requestId: 'other-session',
+      frameId: 'main',
+      loaderId: 'doc',
       response: {
         url: 'https://m.ctrip.com/restapi/soa2/30103/getHotelRoomList',
         mimeType: 'application/json'
@@ -72,6 +77,7 @@ test('edge network response tracker detaches its listener', () => {
   const tracker = createEdgeNetworkResponseTracker({ connection, sessionId: 'session-1' });
 
   tracker.attach();
+  tracker.bindNavigation({ frameId: 'main', loaderId: 'doc' });
   assert.equal(connection.listeners.length, 1);
   tracker.detach();
   assert.equal(connection.listeners.length, 0);
@@ -97,11 +103,14 @@ test('edge network response tracker prefetches room response body after loading 
   const tracker = createEdgeNetworkResponseTracker({ connection, sessionId: 'session-1' });
 
   tracker.attach();
+  tracker.bindNavigation({ frameId: 'main', loaderId: 'doc' });
   connection.emit({
     sessionId: 'session-1',
     method: 'Network.responseReceived',
     params: {
       requestId: 'room-1',
+      frameId: 'main',
+      loaderId: 'doc',
       response: {
         url: 'https://m.ctrip.com/restapi/soa2/30103/getHotelRoomList',
         mimeType: 'application/json'
@@ -122,4 +131,45 @@ test('edge network response tracker prefetches room response body after loading 
 
   assert.equal(bodyResult.body, JSON.stringify({ roomName: '标准大床房' }));
   assert.equal(meta.cachedBody, JSON.stringify({ roomName: '标准大床房' }));
+});
+
+test('reused tabs retain only the navigated document’s prices while access restrictions remain shared', async () => {
+  const { attachCtripCdpGuard } = require('../src/scraper/ctrip-cdp-guard');
+  const { CtripAccessController } = require('../src/ctrip-access-controller');
+  const connection = createMockConnection();
+  const controller = new CtripAccessController();
+  const detachGuard = attachCtripCdpGuard(connection, 'worker', controller);
+  const tracker = createEdgeNetworkResponseTracker({ connection, sessionId: 'worker' });
+  tracker.attach();
+  const url = 'https://m.ctrip.com/restapi/soa2/30103/getHotelRoomList';
+  const send = (method, params) => connection.emit({ sessionId: 'worker', method, params });
+  const response = (requestId, loaderId, frameId = 'main', status = 200) =>
+    send('Network.responseReceived', {
+      requestId,
+      loaderId,
+      frameId,
+      response: { url, mimeType: 'application/json', status }
+    });
+  send('Network.requestWillBeSent', {
+    requestId: 'old',
+    loaderId: 'A',
+    frameId: 'main',
+    request: { url }
+  });
+  response('old-early', 'A');
+  response('new-early', 'B');
+  send('Network.loadingFinished', { requestId: 'new-early' });
+  assert.equal(tracker.requestMeta.size, 0);
+  tracker.bindNavigation({ frameId: 'main', loaderId: 'B' });
+  response('old', 'A', 'main', 403);
+  response('unattributed', '');
+  response('subframe', 'B', 'child');
+  response('new-late', 'B');
+  await tracker.waitForPendingBodyReads();
+  assert.deepEqual([...tracker.roomRequestMeta.keys()], ['new-early', 'new-late']);
+  assert.ok(tracker.requestMeta.get('new-early').cachedBody);
+  assert.equal(controller.issue.kind, 'access_denied');
+  assert.throws(() => controller.assertAllowed(), { code: 'CTRIP_ACCESS_PAUSED' });
+  tracker.detach();
+  detachGuard();
 });

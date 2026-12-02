@@ -4,6 +4,11 @@ const { readEdgeResponseBodyWithRetry } = require('./response-body-reader');
 
 const ROOM_RESPONSE_PREFETCH_TIMEOUT_MS = 2500;
 const ROOM_RESPONSE_PREFETCH_MAX_ATTEMPTS = 2;
+const DOCUMENT_EVENTS = new Set([
+  'Network.requestWillBeSent',
+  'Network.responseReceived',
+  'Network.loadingFinished'
+]);
 
 function createEdgeNetworkResponseTracker({
   connection = null,
@@ -14,7 +19,8 @@ function createEdgeNetworkResponseTracker({
   const roomRequestMeta = new Map();
   const trackedUrls = new Set();
   const finishedRequestIds = new Set();
-  const navigationRequestIds = new Set();
+  let navigation = null;
+  let earlyEvents = [];
   let removeListener = null;
 
   const prefetchRoomResponseBody = (requestId, meta) => {
@@ -66,7 +72,6 @@ function createEdgeNetworkResponseTracker({
     const response = params.response || {};
     const requestId = params.requestId;
     const responseUrl = response.url;
-    if (navigationRequestIds.size && !navigationRequestIds.has(requestId)) return;
     if (!requestId || !responseUrl) {
       return;
     }
@@ -101,19 +106,51 @@ function createEdgeNetworkResponseTracker({
     }
   };
 
-  const handleNetworkEvent = (message = {}) => {
-    if (message.sessionId === sessionId && message.method === 'Network.requestWillBeSent') {
-      const { requestId, request } = message.params || {};
-      navigationRequestIds.add(requestId);
-      if (isRoomListNetworkResponse(request?.url || '')) {
+  const processDocumentEvent = (message) => {
+    const { requestId, loaderId, frameId } = message.params || {};
+    if (message.method === 'Network.loadingFinished') {
+      // The completion event carries only the request ID.
+      if (requestMeta.has(requestId)) handleLoadingFinished(message);
+      return;
+    }
+    if (loaderId !== navigation.loaderId || (frameId && frameId !== navigation.frameId)) return;
+    if (message.method === 'Network.requestWillBeSent') {
+      const { request } = message.params;
+      if (requestId && isRoomListNetworkResponse(request?.url || '')) {
         const meta = { url: request.url, mimeType: '', pending: true };
         requestMeta.set(requestId, meta);
         roomRequestMeta.set(requestId, meta);
         trackedUrls.add(request.url);
       }
+      return;
     }
     handleResponseReceived(message);
-    handleLoadingFinished(message);
+  };
+
+  const handleNetworkEvent = (message = {}) => {
+    if (message.sessionId !== sessionId || !DOCUMENT_EVENTS.has(message.method)) return;
+    if (navigation) processDocumentEvent(message);
+    else earlyEvents.push(message);
+  };
+
+  const bindNavigation = ({ loaderId, frameId, errorText } = {}) => {
+    if (!loaderId || !frameId || errorText) {
+      throw new Error('无法确认本次酒店导航的主文档，已保留原有报价。');
+    }
+    navigation = { loaderId, frameId };
+    // CDP may deliver the new document's requests before resolving Page.navigate.
+    for (const message of earlyEvents) processDocumentEvent(message);
+    earlyEvents = [];
+  };
+
+  const assertCurrentFrame = (frame) => {
+    if (
+      !navigation ||
+      frame?.id !== navigation.frameId ||
+      frame?.loaderId !== navigation.loaderId
+    ) {
+      throw new Error('采集期间酒店主文档发生变化，已保留原有报价。');
+    }
   };
 
   const attach = () => {
@@ -139,8 +176,10 @@ function createEdgeNetworkResponseTracker({
     requestMeta,
     roomRequestMeta,
     trackedUrls,
-    handleResponseReceived,
-    handleLoadingFinished,
+    bindNavigation,
+    assertCurrentFrame,
+    handleResponseReceived: handleNetworkEvent,
+    handleLoadingFinished: handleNetworkEvent,
     handleNetworkEvent,
     attach,
     detach,

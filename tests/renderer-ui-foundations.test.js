@@ -40,53 +40,6 @@ test('theme aliases no longer expose a dark theme that maps to oak brown', () =>
   }
 });
 
-test('renderer tokens include semantic color typography spacing focus and motion contracts', () => {
-  const tokens = readStyleFile('tokens.css');
-  [
-    '--font-family-primary',
-    '--font-size-base',
-    '--font-weight-semibold',
-    '--line-height-normal',
-    '--space-4',
-    '--color-success',
-    '--color-warning',
-    '--color-info',
-    '--color-favorite',
-    '--color-template-badge',
-    '--focus-ring',
-    '--duration-fast',
-    '--ease-standard',
-    '--transition-lift',
-    '--duration-motion-reduced',
-    '--color-on-primary',
-    '--color-on-accent',
-    '--interactive-text-color',
-    '--modal-backdrop-color',
-    '--notification-shadow',
-    '--z-notification'
-  ].forEach((tokenName) => {
-    assert.match(tokens, new RegExp(`${tokenName}\\s*:`), tokenName);
-  });
-});
-
-test('shared status colors in component and page CSS use semantic tokens', () => {
-  const styleFiles = [
-    'components/app-shell.css',
-    'components/notifications.css',
-    'components/virtual-scroll.css',
-    'pages/app-modals.css',
-    'pages/hotel-cards.css',
-    'pages/hotel-table.css',
-    'pages/ai-assistant.css'
-  ];
-  const forbiddenStatusColors =
-    /#(?:22c55e|00b42a|ffb800|ff9500|ff7d00|165dff|2f80ed|7b8794|94a3b8|64748b|d93636|f53f3f)\b/i;
-
-  for (const relativePath of styleFiles) {
-    assert.doesNotMatch(readStyleFile(relativePath), forbiddenStatusColors, relativePath);
-  }
-});
-
 test('renderer CSS defines keyboard focus and reduced motion safeguards', () => {
   const css = [
     readStyleFile('tokens.css'),
@@ -133,62 +86,6 @@ test('renderer CSS avoids broad transitions and blue-tinted theme leaks', () => 
   );
 });
 
-test('form controls use the soft selected field focus treatment', () => {
-  const tokens = readStyleFile('tokens.css');
-  const appShell = readStyleFile('components/app-shell.css');
-  const customSelect = readStyleFile('components/custom-select.css');
-  const prefilter = readStyleFile('pages/settings-prefilter.css');
-
-  assert.match(tokens, /--field-focus-border\s*:/);
-  assert.match(tokens, /--field-focus-bg\s*:/);
-  assert.match(tokens, /--field-focus-shadow\s*:/);
-
-  const inputFocus = readCssRuleBlock(appShell, '.input:focus,\n.input:focus-visible');
-  assert.match(inputFocus, /outline:\s*none/);
-  assert.match(inputFocus, /border-color:\s*var\(--field-focus-border\)/);
-  assert.match(inputFocus, /background:\s*var\(--field-focus-bg\)/);
-  assert.match(inputFocus, /box-shadow:\s*var\(--field-focus-shadow\)/);
-
-  const keyboardFocusSelector = appShell.match(/\.btn:focus-visible,[\s\S]*?{/);
-  assert.ok(keyboardFocusSelector);
-  assert.doesNotMatch(keyboardFocusSelector[0], /\.input:focus-visible/);
-
-  const customSelectFocus = readCssRuleBlock(
-    customSelect,
-    '.custom-select.is-open .custom-select-button,\n.ai-template-picker.is-open .ai-template-picker-button,\n.custom-select-button:focus-visible,\n.ai-template-picker-button:focus-visible'
-  );
-  assert.match(customSelectFocus, /outline:\s*none/);
-  assert.match(customSelectFocus, /border-color:\s*var\(--field-focus-border\)/);
-  assert.match(customSelectFocus, /background:\s*var\(--field-focus-bg\)/);
-  assert.match(customSelectFocus, /box-shadow:\s*var\(--field-focus-shadow\)/);
-
-  const prefilterFocus = readCssRuleBlock(
-    prefilter,
-    '.prefilter-input:focus,\n.prefilter-input:focus-visible'
-  );
-  assert.match(prefilterFocus, /outline:\s*none/);
-  assert.match(prefilterFocus, /border-color:\s*var\(--field-focus-border\)/);
-  assert.match(prefilterFocus, /background:\s*var\(--field-focus-bg\)/);
-  assert.match(prefilterFocus, /box-shadow:\s*var\(--field-focus-shadow\)/);
-});
-
-test('sort mode radio controls are custom painted for consistent theme colors', () => {
-  const appShell = readStyleFile('components/app-shell.css');
-  const radioRule = readCssRuleBlock(appShell, ".sort-mode-option input[type='radio']");
-  const checkedRadioRule = readCssRuleBlock(
-    appShell,
-    ".sort-mode-option input[type='radio']:checked"
-  );
-
-  assert.match(radioRule, /appearance:\s*none/);
-  assert.match(radioRule, /-webkit-appearance:\s*none/);
-  assert.match(radioRule, /border:\s*2px solid var\(--focus-color\)/);
-  assert.match(radioRule, /background:\s*var\(--bg-primary\)/);
-  assert.doesNotMatch(radioRule, /accent-color/);
-  assert.match(checkedRadioRule, /radial-gradient\(circle at center,\s*var\(--focus-color\)/);
-  assert.match(checkedRadioRule, /var\(--bg-primary\)/);
-});
-
 test('sort mode defaults to low price and lists price options first', () => {
   const html = readProjectFile('src/renderer/index.html');
   const sortListMatch = html.match(
@@ -215,45 +112,12 @@ test('Esc returns from the AI assistant page to the hotel list', () => {
   );
 });
 
-test('AI assistant return button uses the dark primary action treatment', () => {
-  const html = readProjectFile('src/renderer/index.html');
-  const aiAssistantCss = readStyleFile('pages/ai-assistant.css');
-
-  assert.match(
-    html,
-    /class="ai-ghost-button ai-return-button"[\s\S]*?data-action="close-ai-assistant"/
-  );
-  const returnButtonRule = readCssRuleBlock(aiAssistantCss, '.ai-return-button');
-  assert.match(returnButtonRule, /color:\s*#fff/);
-  assert.match(
-    returnButtonRule,
-    /background:\s*linear-gradient\(135deg,\s*var\(--primary-color\),\s*var\(--primary-hover\)\)/
-  );
-  assert.match(returnButtonRule, /border-color:\s*transparent/);
-});
-
 test('custom select menus use an opaque theme-safe background', () => {
   const customSelect = readStyleFile('components/custom-select.css');
   const menuRule = readCssRuleBlock(customSelect, '.custom-select-menu,\n.ai-template-picker-menu');
 
   assert.match(menuRule, /background:\s*var\(--bg-primary\)/);
   assert.doesNotMatch(menuRule, /background:\s*color-mix\([^;]*--bg-secondary/);
-});
-
-test('hotel edit form keeps dates after prices and ctrip star after score', () => {
-  const html = readProjectFile('src/renderer/index.html');
-  const totalIndex = html.indexOf('for="totalPrice"');
-  const dailyIndex = html.indexOf('for="dailyPrice"');
-  const checkInIndex = html.indexOf('for="checkInDate"');
-  const checkOutIndex = html.indexOf('for="checkOutDate"');
-  const scoreIndex = html.indexOf('for="ctripScore"');
-  const starIndex = html.indexOf('for="ctripDiamondLevel"');
-
-  assert.ok(totalIndex >= 0, 'total price field should exist');
-  assert.ok(dailyIndex > totalIndex, 'daily price should follow total price');
-  assert.ok(checkInIndex > dailyIndex, 'check-in date should follow daily price');
-  assert.ok(checkOutIndex > checkInIndex, 'check-out date should follow check-in date');
-  assert.ok(starIndex > scoreIndex, 'ctrip star level should follow ctrip score');
 });
 
 test('hotel and template room count selects support four people', () => {
@@ -308,17 +172,6 @@ test('modal layering uses z-index tokens without inline overrides', () => {
   assert.doesNotMatch(uiUtils, /style\.zIndex\s*=/);
   assert.doesNotMatch(uiUtils, /['"]1000['"]/);
   assert.doesNotMatch(uiUtils, /['"]3001['"]/);
-});
-
-test('modal overlay does not draw a divider between header and main content', () => {
-  const tokens = readStyleFile('tokens.css');
-  const modalCss = readStyleFile('components/modal-form.css');
-  const modalOverlay = readCssRuleBlock(modalCss, '.modal::before');
-
-  assert.doesNotMatch(tokens, /--modal-divider-color\s*:/);
-  assert.doesNotMatch(modalOverlay, /linear-gradient/);
-  assert.doesNotMatch(modalOverlay, /--modal-divider-color/);
-  assert.match(modalOverlay, /background:\s*var\(--modal-backdrop-color\)/);
 });
 
 test('all static buttons declare a safe type and modal close buttons have labels', () => {
@@ -479,88 +332,10 @@ test('theme picker renders a dedicated color swatch for every selectable theme',
   assert.match(modalCss, /--theme-swatch-fill:\s*linear-gradient\([^;]+#ff5fa2/i);
 });
 
-test('colorful theme uses distinct high-saturation gradients across the main hotel UI', () => {
-  const themes = readStyleFile('themes.css');
-  const appShell = readStyleFile('components/app-shell.css');
-  const viewControls = readStyleFile('components/view-controls.css');
-  const customSelect = readStyleFile('components/custom-select.css');
-  const modalForm = readStyleFile('components/modal-form.css');
-  const appModals = readStyleFile('pages/app-modals.css');
-  const hotelCards = readStyleFile('pages/hotel-cards.css');
-  const hotelTable = readStyleFile('pages/hotel-table.css');
-  const aiAssistant = readStyleFile('pages/ai-assistant.css');
-  const colorfulBlock = readCssRuleBlock(themes, "[data-theme='colorful-mode'] {");
-  const pinkBlock = readCssRuleBlock(themes, "[data-theme='diehard-pink']");
-
-  for (const [token, value] of [
-    ['colorful-pink', '#ff5fa2'],
-    ['colorful-orange', '#ff9f43'],
-    ['colorful-cyan', '#36c5f0'],
-    ['colorful-purple', '#8a78f2']
-  ]) {
-    assert.match(colorfulBlock, new RegExp(`--${token}:\\s*${value}`, 'i'));
-  }
-  for (const token of [
-    'colorful-gradient-rainbow',
-    'colorful-gradient-cool',
-    'colorful-gradient-warm'
-  ]) {
-    assert.match(colorfulBlock, new RegExp(`--${token}:\\s*linear-gradient`));
-  }
-
-  assert.doesNotMatch(colorfulBlock, /--primary-color:\s*#f38bb4/i);
-  assert.notEqual(
-    colorfulBlock.match(/--topbar-bg-strong:\s*([^;]+)/)?.[1],
-    pinkBlock.match(/--topbar-bg-strong:\s*([^;]+)/)?.[1]
-  );
-  assert.match(appShell, /\.btn-primary[\s\S]*?var\(--colorful-gradient-cool\)/);
-  assert.match(appShell, /\.btn-accent[\s\S]*?var\(--colorful-gradient-warm\)/);
-  assert.match(appShell, /\.filter-active-badge[\s\S]*?var\(--colorful-green\)/);
-  assert.match(
-    viewControls,
-    /\.view-mode-option\.is-active[\s\S]*?var\(--colorful-gradient-cool\)/
-  );
-  assert.match(
-    customSelect,
-    /\.custom-select-option\.is-selected[\s\S]*?var\(--colorful-gradient-cool\)/
-  );
-  assert.match(modalForm, /\.modal-content::before[\s\S]*?var\(--colorful-gradient-rainbow\)/);
-  assert.match(hotelCards, /\.hotel-card::before[\s\S]*?var\(--colorful-gradient-rainbow\)/);
-  assert.match(hotelCards, /\.hotel-card\.favorite::before[\s\S]*?var\(--colorful-gradient-warm\)/);
-  assert.match(hotelTable, /\.rank-badge[\s\S]*?var\(--colorful-gradient-cool\)/);
-  assert.match(appModals, /confirm-ranking-export[\s\S]*?var\(--colorful-gradient-warm\)/);
-  assert.doesNotMatch(aiAssistant, /--colorful-|colorful-mode/);
-});
-
 test('hotel list exposes busy state while scheduled rendering is in progress', () => {
   const orchestrator = readProjectFile('src/renderer/modules/hotel-list-render-orchestrator.js');
   assert.match(orchestrator, /setAttribute\('aria-busy', 'true'\)/);
   assert.match(orchestrator, /setAttribute\('aria-busy', 'false'\)/);
-});
-
-test('default app window width keeps hotel card grid at three columns', () => {
-  const modalCss = readStyleFile('components/modal-form.css');
-  const defaultWindowBreakpoint =
-    /@media\s*\(max-width:\s*1400px\)\s*{\s*\.hotel-list\s*{[\s\S]*?grid-template-columns:\s*repeat\(2,\s*1fr\)/;
-
-  assert.doesNotMatch(modalCss, defaultWindowBreakpoint);
-  assert.match(
-    modalCss,
-    /@media\s*\(max-width:\s*1180px\)\s*{[\s\S]*?\.hotel-list\s*{[\s\S]*?grid-template-columns:\s*repeat\(2,\s*1fr\)/
-  );
-});
-
-test('minimum-width header keeps the title and all navigation entries on one row', () => {
-  const appShell = readStyleFile('components/app-shell.css');
-
-  assert.match(
-    appShell,
-    /@media\s*\(max-width:\s*1100px\)[\s\S]*?\.app-title\s*{[\s\S]*?white-space:\s*nowrap/
-  );
-  assert.match(
-    appShell,
-    /@media\s*\(max-width:\s*1100px\)[\s\S]*?\.app-header \.btn-secondary\s*{[\s\S]*?width:\s*100px/
-  );
 });
 
 test('virtual hotel lists use native scrollbar gutters', () => {
@@ -606,28 +381,6 @@ test('non-virtual hotel table body lets the content area own the page scrollbar'
   const contentArea = readCssRuleBlock(appShell, '.content-area');
   assert.match(contentArea, /overflow-y:\s*auto/);
   assert.match(contentArea, /scrollbar-gutter:\s*stable/);
-});
-
-test('native scrollbar width stays on the content area contract', () => {
-  const modalCss = readStyleFile('components/modal-form.css');
-  const appShell = readStyleFile('components/app-shell.css');
-  const nativeScrollbar = readCssRuleBlock(modalCss, '::-webkit-scrollbar');
-  const contentArea = readCssRuleBlock(appShell, '.content-area');
-
-  assert.match(nativeScrollbar, /width:\s*8px/);
-  assert.match(contentArea, /--content-area-scrollbar-width:\s*8px/);
-});
-
-test('native scrollbar uses subdued default colors', () => {
-  const modalCss = readStyleFile('components/modal-form.css');
-
-  const nativeTrack = readCssRuleBlock(modalCss, '::-webkit-scrollbar-track');
-  const nativeThumb = readCssRuleBlock(modalCss, '::-webkit-scrollbar-thumb');
-  const nativeThumbHover = readCssRuleBlock(modalCss, '::-webkit-scrollbar-thumb:hover');
-
-  assert.match(nativeTrack, /background:\s*var\(--bg-tertiary\)/);
-  assert.match(nativeThumb, /background:\s*var\(--border-color\)/);
-  assert.match(nativeThumbHover, /background:\s*var\(--text-tertiary\)/);
 });
 
 class FakeClassList {

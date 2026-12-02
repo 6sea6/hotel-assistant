@@ -301,12 +301,14 @@ async function captureListHtmlPagesWithEdge(pageUrls = [], edgeSessionOptions = 
       let previousProgressCount = 0;
       let stableRounds = 0;
 
-      for (let round = 0; round < maxScrollRounds; round += 1) {
+      // Round zero reads the initial viewport before moving a virtualized list.
+      for (let round = 0; round <= maxScrollRounds; round += 1) {
         const roundStartedAt = Date.now();
         const scrollResult = await evaluateInSession(
           connection,
           sessionId,
           buildListPageScrollExpression({
+            scroll: round > 0,
             includeFullEdgeHtml: options.includeFullEdgeHtml === true
           }),
           {
@@ -336,7 +338,7 @@ async function captureListHtmlPagesWithEdge(pageUrls = [], edgeSessionOptions = 
           html: [domHtml, networkSnapshot.html, listApiSnapshot.html].filter(Boolean).join('\n'),
           source: 'edge-cdp',
           durationMs: durationSince(roundStartedAt),
-          scrollRound: round + 1,
+          scrollRound: round,
           scrollHeight: Number(parsed.scrollHeight) || 0,
           candidateDomCount: Number(parsed.candidateCount) || 0,
           scrollContainerCount: Number(parsed.scrollContainerCount) || 0,
@@ -383,6 +385,7 @@ async function captureListHtmlPagesWithEdge(pageUrls = [], edgeSessionOptions = 
         const progressChanged = currentProgress > previousProgressCount;
         if (
           !progressChanged &&
+          !parsed.scrollActions &&
           Math.abs(currentHeight - previousHeight) <= 24 &&
           currentCount === previousCount &&
           previousCount >= 0

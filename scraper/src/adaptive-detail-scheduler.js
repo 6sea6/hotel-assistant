@@ -80,8 +80,18 @@ function isSoftPriceFailureResult(result = {}) {
     return false;
   }
 
-  const totalPrice = result.totalPrice ?? result.total_price;
-  const hasNoPrice = totalPrice === null || totalPrice === undefined || totalPrice === '';
+  const hasNoPrice = ![
+    result.totalPrice,
+    result.total_price,
+    result.dailyPrice,
+    result.daily_price,
+    result.displayPrice,
+    ...(result.eligibleHotels || []).flatMap((hotel) => [
+      hotel.daily_price,
+      hotel.total_price,
+      hotel.price_details?.current
+    ])
+  ].some((value) => Number(value) > 0);
   return Boolean(signals.edgeAttempted && hasNoPrice);
 }
 
@@ -314,12 +324,26 @@ class AdaptiveDetailScheduler {
     }
 
     const softFailure = isSoftPriceFailureResult(result);
+    const previousMode = this.mode;
+    this.recordHealth(softFailure);
+
+    this.emit('batch_schedule_outcome', {
+      page_index: index,
+      hotel_count: total,
+      soft_price_failure: softFailure,
+      previous_scheduler_mode: previousMode,
+      scheduler_mode_changed: previousMode !== this.mode
+    });
+    this.notifyChange();
+    return this.snapshot({ page_index: index, hotel_count: total });
+  }
+
+  recordHealth(softFailure) {
     this.softWindow.push(softFailure);
     if (this.softWindow.length > this.softWindowSize) {
       this.softWindow.shift();
     }
 
-    const previousMode = this.mode;
     if (this.completedCount >= this.warmupHotelCount && this.mode === 'warmup') {
       this.mode = 'normal';
     }
@@ -334,22 +358,29 @@ class AdaptiveDetailScheduler {
       this.mode = 'degraded';
       this.cleanAfterDegrade = 0;
     }
-
-    this.emit('batch_schedule_outcome', {
-      page_index: index,
-      hotel_count: total,
-      soft_price_failure: softFailure,
-      previous_scheduler_mode: previousMode,
-      scheduler_mode_changed: previousMode !== this.mode
-    });
-    this.notifyChange();
-    return this.snapshot({ page_index: index, hotel_count: total });
   }
 
   recordError(error, { index = null, total = null } = {}) {
     this.activeCount = Math.max(0, this.activeCount - 1);
     this.completedCount += 1;
+    const message = String(error?.message || error || '');
+    const cancelled =
+      error?.name === 'AbortError' ||
+      /ABORT|CANCEL/i.test(String(error?.code || '')) ||
+      /取消|cancelled|canceled|aborted/i.test(message);
+    const transientFailure =
+      !cancelled &&
+      /timeout|timed out|超时|ECONN|ENET|EAI_AGAIN|socket|network|fetch failed|websocket|target closed|session closed|connection closed|disconnected|execution context|context.*destroyed|detached|浏览器.*(关闭|断开)/i.test(
+        `${error?.name || ''} ${error?.code || ''} ${message}`
+      );
+    const previousMode = this.mode;
+    if (transientFailure) this.recordHealth(true);
+    // Unknown errors cannot count towards consecutive healthy recovery either.
+    else if (!cancelled) this.cleanAfterDegrade = 0;
     this.emit('batch_schedule_error', {
+      transient_failure: transientFailure,
+      previous_scheduler_mode: previousMode,
+      scheduler_mode_changed: previousMode !== this.mode,
       page_index: index,
       hotel_count: total,
       error_type: error && error.name ? error.name : 'Error',

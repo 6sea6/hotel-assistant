@@ -388,6 +388,14 @@ async function evaluateInSession(connection, sessionId, expression, options = {}
       signal: options.signal || null
     }
   );
+  if (result?.exceptionDetails) {
+    const details = result.exceptionDetails;
+    const error = new Error(
+      details.exception?.description || details.text || 'Browser evaluation failed'
+    );
+    error.code = 'CDP_EVALUATION_FAILED';
+    throw error;
+  }
   return result && result.result ? result.result.value : undefined;
 }
 

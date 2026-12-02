@@ -210,6 +210,18 @@
  * Hotel payload before normalization. Used for imports, legacy store data,
  * renderer form payloads, and external collection input.
  *
+ * @typedef {object} HotelPriceEvidence
+ * @property {string} [basis]
+ * @property {number|string|null} [current]
+ * @property {number|null} [original]
+ * @property {number|null} [explicit_total]
+ * @property {number|null} [estimated_total]
+ * @property {boolean} [settlement_verified]
+ * @property {string} [currency]
+ * @property {string[]} [conditions]
+ */
+
+/**
  * @typedef {object} RawHotelRecord
  * @property {EntityId|null} [id]
  * @property {string|null} [name]
@@ -217,6 +229,7 @@
  * @property {string|null} [website]
  * @property {number|string|null} [total_price]
  * @property {number|string|null} [daily_price]
+ * @property {HotelPriceEvidence|null} [price_details]
  * @property {string|null} [check_in_date]
  * @property {string|null} [check_out_date]
  * @property {number|string|null} [days]
@@ -252,6 +265,7 @@
  * @property {string} website
  * @property {number|null} total_price
  * @property {number|null} daily_price
+ * @property {HotelPriceEvidence|null} [price_details]
  * @property {string|null} check_in_date
  * @property {string|null} check_out_date
  * @property {number|null} days

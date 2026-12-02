@@ -15,7 +15,8 @@ const {
   EDGE_CDP_CLEANUP_TIMEOUT_MS,
   EDGE_CDP_CONNECTION_CLOSE_TIMEOUT_MS,
   assertEdgeNotAborted,
-  buildCdpSendOptions
+  buildCdpSendOptions,
+  isAbortLikeError
 } = require('./edge-retry-policy');
 const { isReusableEdgeHotelTarget } = require('./target-reuse');
 
@@ -51,51 +52,76 @@ async function connectEdgeDebugger({
     sessionOptions
   };
 
-  await perf.runPhase(
-    'edge_connect',
-    {
-      url,
-      captureMethod,
-      hasDebuggerUrl: Boolean(sessionOptions.debuggerUrl),
-      hasDebuggingPort: Boolean(sessionOptions.debuggingPort)
-    },
-    async () => {
-      assertEdgeNotAborted(signal, 'edge_connect');
-      if (sessionOptions.debuggerUrl) {
-        result.connection = await connectToDebugger(sessionOptions.debuggerUrl, EdgeWebSocket);
-      } else if (sessionOptions.debuggingPort) {
-        try {
-          const debuggerUrl = await waitForDebuggerEndpoint(sessionOptions.debuggingPort, 3000);
-          result.connection = await connectToDebugger(debuggerUrl, EdgeWebSocket);
-        } catch (_error) {
-          if (!edgeExecutable) {
-            throw _error;
+  try {
+    await perf.runPhase(
+      'edge_connect',
+      {
+        url,
+        captureMethod,
+        hasDebuggerUrl: Boolean(sessionOptions.debuggerUrl),
+        hasDebuggingPort: Boolean(sessionOptions.debuggingPort)
+      },
+      async () => {
+        assertEdgeNotAborted(signal, 'edge_connect');
+        if (sessionOptions.debuggerUrl) {
+          result.connection = await connectToDebugger(sessionOptions.debuggerUrl, EdgeWebSocket);
+        } else if (sessionOptions.debuggingPort) {
+          let debuggerUrl;
+          try {
+            debuggerUrl = await waitForDebuggerEndpoint(sessionOptions.debuggingPort, 3000);
+          } catch (_error) {
+            assertEdgeNotAborted(signal, 'edge_connect');
+            if (isAbortLikeError(_error)) throw _error;
+            if (!edgeExecutable) {
+              throw _error;
+            }
+            const launched = await launchManagedEdgeSession(
+              edgeExecutable,
+              sessionOptions,
+              sessionOptions.debuggingPort
+            );
+            result.browser = launched.browser;
+            result.browserExecutable = launched.browserExecutable || edgeExecutable;
+            result.browserPort = launched.port || sessionOptions.debuggingPort || 0;
+            result.userDataDir = launched.userDataDir;
+            result.shouldCleanupUserDataDir = launched.shouldCleanupUserDataDir;
+            debuggerUrl = launched.debuggerUrl;
           }
-          const launched = await launchManagedEdgeSession(
-            edgeExecutable,
-            sessionOptions,
-            sessionOptions.debuggingPort
-          );
+          assertEdgeNotAborted(signal, 'edge_connect');
+          result.connection = await connectToDebugger(debuggerUrl, EdgeWebSocket);
+        } else {
+          const launched = await launchManagedEdgeSession(edgeExecutable, sessionOptions);
           result.browser = launched.browser;
           result.browserExecutable = launched.browserExecutable || edgeExecutable;
-          result.browserPort = launched.port || sessionOptions.debuggingPort || 0;
+          result.browserPort = launched.port || 0;
           result.userDataDir = launched.userDataDir;
           result.shouldCleanupUserDataDir = launched.shouldCleanupUserDataDir;
           result.connection = await connectToDebugger(launched.debuggerUrl, EdgeWebSocket);
         }
-      } else {
-        const launched = await launchManagedEdgeSession(edgeExecutable, sessionOptions);
-        result.browser = launched.browser;
-        result.browserExecutable = launched.browserExecutable || edgeExecutable;
-        result.browserPort = launched.port || 0;
-        result.userDataDir = launched.userDataDir;
-        result.shouldCleanupUserDataDir = launched.shouldCleanupUserDataDir;
-        result.connection = await connectToDebugger(launched.debuggerUrl, EdgeWebSocket);
       }
-    }
-  );
+    );
 
-  return result;
+    assertEdgeNotAborted(signal, 'edge_connect');
+    return result;
+  } catch (error) {
+    // Ownership has not reached the caller yet; release resources acquired here.
+    await cleanupEdgeTargetSession({
+      perf,
+      url,
+      captureMethod,
+      targetMode: 'connect-failed',
+      targetCreated: false,
+      temporaryProfile: result.shouldCleanupUserDataDir,
+      connection: result.connection,
+      sessionId: '',
+      targetId: '',
+      browser: result.browser,
+      browserExecutable: result.browserExecutable,
+      browserPort: result.browserPort,
+      userDataDir: result.userDataDir
+    });
+    throw error;
+  }
 }
 
 async function acquireEdgeTarget({
@@ -167,12 +193,10 @@ async function acquireEdgeTarget({
           }
         }
       }
-    } catch (_error) {
-      // Listing targets is best effort; only fall back when the requested target cannot be used.
-      if (preferredTargetId) {
-        targetId = preferredTargetId;
-        targetMode = 'reused-worker';
-      }
+    } catch (error) {
+      // Do not create more tabs when discovery failed or cancellation was requested.
+      assertEdgeNotAborted(signal, 'edge_target');
+      throw error;
     }
 
     if (!targetId) {
@@ -185,6 +209,15 @@ async function acquireEdgeTarget({
           buildCdpSendOptions(signal, EDGE_CDP_COMMAND_TIMEOUT_MS)
         );
       } catch (_hiddenTargetError) {
+        assertEdgeNotAborted(signal, 'edge_target');
+        if (
+          isAbortLikeError(_hiddenTargetError) ||
+          !/hidden|background|invalid param|unknown param|unrecognized param/i.test(
+            _hiddenTargetError.message || ''
+          )
+        ) {
+          throw _hiddenTargetError;
+        }
         createdTarget = await connection.send(
           'Target.createTarget',
           { url: 'about:blank' },
@@ -213,6 +246,7 @@ async function acquireEdgeTarget({
       };
     }
 
+    assertEdgeNotAborted(signal, 'edge_target');
     const attachedTarget = await connection.send(
       'Target.attachToTarget',
       {
@@ -249,6 +283,13 @@ async function acquireEdgeTarget({
       errorResult: null
     };
   } catch (error) {
+    if (shouldCloseTarget && targetId) {
+      await connection
+        .send('Target.closeTarget', { targetId }, '', {
+          timeoutMs: EDGE_CDP_CLEANUP_TIMEOUT_MS
+        })
+        .catch(() => undefined);
+    }
     targetPhase.error(error, { targetMode, targetCreated: shouldCloseTarget });
     throw error;
   }

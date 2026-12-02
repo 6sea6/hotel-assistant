@@ -4,6 +4,7 @@ function toPositiveNumber(value) {
 }
 
 function getPerPersonDailyPrice(hotel = {}) {
+  if (hotel.price_details?.basis === 'display_unknown') return null;
   const dailyPrice = toPositiveNumber(hotel.daily_price);
   const roomOccupancy = toPositiveNumber(hotel.room_count);
   if (dailyPrice === null || roomOccupancy === null) {
@@ -14,6 +15,7 @@ function getPerPersonDailyPrice(hotel = {}) {
 }
 
 function getRawPerPersonDailyPrice(hotel = {}) {
+  if (hotel.price_details?.basis === 'display_unknown') return null;
   const dailyPrice = toPositiveNumber(hotel.daily_price);
   const roomOccupancy = toPositiveNumber(hotel.room_count);
   return dailyPrice === null || roomOccupancy === null ? null : dailyPrice / roomOccupancy;

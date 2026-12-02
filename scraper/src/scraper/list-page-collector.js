@@ -52,7 +52,9 @@ async function collectListPageCandidates(listUrl, template = {}, rawFilters = {}
     edgePages: []
   };
   let candidates = [];
-  let prefilter = filterListPageCandidates(candidates, filters);
+  const selectCandidates = () =>
+    filterListPageCandidates(candidates, filters, options.excludedDetailUrls);
+  let prefilter = selectCandidates();
   let previousSelectedCount = 0;
   let staleSelectedRounds = 0;
   for (const pageUrl of options.browserFirst ? [] : pageUrls) {
@@ -77,7 +79,7 @@ async function collectListPageCandidates(listUrl, template = {}, rawFilters = {}
       performance.htmlPages.push(pageRecord);
       performance.htmlFetchMs += pageRecord.durationMs;
       appendPageCandidates(candidates, pageCandidates, candidates.length);
-      prefilter = filterListPageCandidates(candidates, filters);
+      prefilter = selectCandidates();
       if (prefilter.selected.length >= filters.desiredHotelCount) {
         break;
       }
@@ -158,7 +160,7 @@ async function collectListPageCandidates(listUrl, template = {}, rawFilters = {}
       pages.push(pageRecord);
       performance.staticApiPages.push(pageRecord);
       appendPageCandidates(candidates, pageCandidates, candidates.length);
-      prefilter = filterListPageCandidates(candidates, filters);
+      prefilter = selectCandidates();
     }
   }
 
@@ -204,7 +206,7 @@ async function collectListPageCandidates(listUrl, template = {}, rawFilters = {}
       pages.push(pageRecord);
       performance.edgePages.push(pageRecord);
       appendPageCandidates(candidates, pageCandidates, candidates.length);
-      prefilter = filterListPageCandidates(candidates, filters);
+      prefilter = selectCandidates();
       return pageRecord;
     };
     edgeCapture =
@@ -238,7 +240,7 @@ async function collectListPageCandidates(listUrl, template = {}, rawFilters = {}
         error: edgeCapture.error
       });
     }
-    prefilter = filterListPageCandidates(candidates, filters);
+    prefilter = selectCandidates();
   }
 
   candidates = candidates.sort((left, right) => left.sourceOrder - right.sourceOrder);

@@ -7,7 +7,9 @@ const { allocateUniqueId, getIdKey } = require('../../shared/id-utils');
  * @returns {string}
  */
 function normalizeBusinessKeyPart(value) {
-  return String(value || '').trim().toLowerCase();
+  return String(value || '')
+    .trim()
+    .toLowerCase();
 }
 
 /**
@@ -153,12 +155,18 @@ function flushRepositoryState(state) {
     return;
   }
 
-  hotelStorage.setExpandedHotelsToStore(
-    state.store,
-    state.hotelsCache,
-    state.normalizeHotelPayload
-  );
-  state.dirty = false;
+  try {
+    hotelStorage.setExpandedHotelsToStore(
+      state.store,
+      state.hotelsCache,
+      state.normalizeHotelPayload
+    );
+    state.dirty = false;
+  } catch (error) {
+    // A rejected save must not leave unsaved records visible in the shared cache.
+    resetRepositoryState(state);
+    throw error;
+  }
 }
 
 /**
@@ -311,24 +319,9 @@ function createHotelRepository({ store, normalizeHotelPayload }) {
     flushRepositoryState(state);
   };
 
-  const scheduleFlush = () => {
+  const persistMutation = () => {
     state.dirty = true;
-    clearFlushTimer(state);
-    state.flushTimer = setTimeout(() => {
-      state.flushTimer = null;
-      if (state.dirty) {
-        writeAll(state.hotelsCache);
-        state.dirty = false;
-      }
-    }, 300);
-
-    if (
-      state.flushTimer &&
-      typeof state.flushTimer === 'object' &&
-      typeof state.flushTimer.unref === 'function'
-    ) {
-      state.flushTimer.unref();
-    }
+    flush();
   };
 
   const getAll = () => {
@@ -356,7 +349,7 @@ function createHotelRepository({ store, normalizeHotelPayload }) {
       });
       state.hotelsCache.push(newHotel);
       rebuildIndex();
-      scheduleFlush();
+      persistMutation();
       bumpRevision(state);
       return cloneHotel(newHotel);
     },
@@ -376,7 +369,7 @@ function createHotelRepository({ store, normalizeHotelPayload }) {
         state.hotelsCache[index]
       );
       rebuildIndex();
-      scheduleFlush();
+      persistMutation();
       bumpRevision(state);
       return cloneHotel(state.hotelsCache[index]);
     },
@@ -401,7 +394,7 @@ function createHotelRepository({ store, normalizeHotelPayload }) {
 
       if (results.length > 0) {
         rebuildIndex();
-        scheduleFlush();
+        persistMutation();
         bumpRevision(state);
       }
       return results;
@@ -431,7 +424,7 @@ function createHotelRepository({ store, normalizeHotelPayload }) {
 
       if (added.length > 0) {
         rebuildIndex();
-        scheduleFlush();
+        persistMutation();
         bumpRevision(state);
       }
       return added;
@@ -525,7 +518,7 @@ function createHotelRepository({ store, normalizeHotelPayload }) {
 
       if (added.length > 0 || updated.length > 0) {
         rebuildIndex();
-        scheduleFlush();
+        persistMutation();
         bumpRevision(state);
       }
       return { added, updated, hotels: [...added, ...updated] };
@@ -543,7 +536,7 @@ function createHotelRepository({ store, normalizeHotelPayload }) {
 
       state.hotelsCache.splice(index, 1);
       rebuildIndex();
-      scheduleFlush();
+      persistMutation();
       bumpRevision(state);
       return {
         deletedCount: 1,
@@ -563,7 +556,7 @@ function createHotelRepository({ store, normalizeHotelPayload }) {
       const deletedCount = beforeLength - state.hotelsCache.length;
       rebuildIndex();
       if (deletedCount > 0) {
-        scheduleFlush();
+        persistMutation();
         bumpRevision(state);
       }
       return {

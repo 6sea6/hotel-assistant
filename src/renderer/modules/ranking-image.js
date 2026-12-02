@@ -197,7 +197,14 @@ export async function exportRankingImage(options = {}) {
     ctx.fillStyle = '#1D2129';
     ctx.font = 'bold 22px "Segoe UI", sans-serif';
     if (hotel.total_price) drawSingleLineText(`¥${hotel.total_price}`, x + 100, y, cellWidth - 110);
-    if (hotel.daily_price)
+    if (hotel.price_details?.basis === 'display_unknown')
+      drawSingleLineText(
+        `展示 ¥${hotel.price_details.current ?? hotel.daily_price ?? '-'}（待核对）`,
+        x + 100,
+        y + priceLineGap,
+        cellWidth - 110
+      );
+    else if (hotel.daily_price)
       drawSingleLineText(`¥${hotel.daily_price}`, x + 100, y + priceLineGap, cellWidth - 110);
     ctx.font = '18px "Segoe UI", sans-serif';
   };

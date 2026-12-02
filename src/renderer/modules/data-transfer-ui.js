@@ -200,9 +200,11 @@ function renderDataExportLists(preselectedRoomIndexes = new Set()) {
                   formatExportPrice(hotel.total_price)
                     ? `总价 ${formatExportPrice(hotel.total_price)}`
                     : '',
-                  formatExportPrice(hotel.daily_price)
-                    ? `日均 ${formatExportPrice(hotel.daily_price)}`
-                    : '',
+                  hotel.price_details?.basis === 'display_unknown'
+                    ? `展示报价 ${formatExportPrice(hotel.price_details.current ?? hotel.daily_price)}（口径待核对）`
+                    : formatExportPrice(hotel.daily_price)
+                      ? `日均 ${formatExportPrice(hotel.daily_price)}`
+                      : '',
                   templateNames.get(String(hotel.template_id)) || '',
                   hotel.check_in_date && hotel.check_out_date
                     ? `${hotel.check_in_date} 至 ${hotel.check_out_date}`

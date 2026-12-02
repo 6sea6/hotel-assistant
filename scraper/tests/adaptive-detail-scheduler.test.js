@@ -83,6 +83,9 @@ test('adaptive scheduler degrades after two soft failures and recovers after ten
   });
 
   assert.equal(isSoftPriceFailureResult(softFailureResult()), true);
+  for (const priceEvidence of [{ dailyPrice: 276 }, { eligibleHotels: [{ daily_price: 276 }] }]) {
+    assert.equal(isSoftPriceFailureResult({ ...softFailureResult(), ...priceEvidence }), false);
+  }
   for (let index = 1; index <= 2; index += 1) {
     await scheduler.beforeStart({ index, total: 12 });
     scheduler.recordOutcome(softFailureResult(), { index, total: 12 });
@@ -126,4 +129,28 @@ test('adaptive scheduler opens a hard circuit on first 203 and rejects pending s
   );
   assert.equal(scheduler.snapshot().risk_control_count, 1);
   assert.equal(scheduler.snapshot().circuit_open, true);
+});
+
+test('timeouts and browser disconnects degrade and require consecutive healthy recovery', () => {
+  const scheduler = new AdaptiveDetailScheduler({ maxConcurrency: 3, recoveryCleanCount: 3 });
+  scheduler.recordError(new Error('CDP Runtime.evaluate timed out after 6000ms'));
+  scheduler.recordError(new Error('WebSocket disconnected'));
+  assert.equal(scheduler.mode, 'degraded');
+  scheduler.recordOutcome(pricedResult());
+  scheduler.recordError(new Error('Execution context was destroyed'));
+  assert.equal(scheduler.cleanAfterDegrade, 0);
+  scheduler.recordOutcome(pricedResult());
+  scheduler.recordOutcome(pricedResult());
+  assert.equal(scheduler.mode, 'degraded');
+  scheduler.recordOutcome(pricedResult());
+  assert.equal(scheduler.mode, 'normal');
+});
+
+test('cancellation and validation errors do not create transient failures', () => {
+  const scheduler = new AdaptiveDetailScheduler();
+  scheduler.recordError(Object.assign(new Error('CDP operation aborted'), { code: 'CDP_ABORTED' }));
+  scheduler.recordError(new Error('invalid hotel URL'));
+  assert.equal(scheduler.getSoftFailureCount(), 0);
+  assert.equal(scheduler.activeCount, 0);
+  assert.notEqual(scheduler.mode, 'degraded');
 });

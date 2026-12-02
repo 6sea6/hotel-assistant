@@ -155,6 +155,16 @@ test('renderCardFields returns headerFieldItems', async () => {
   const { cardFields } = await loadModules();
   const hotel = makeHotel();
   const helpers = makeHelpers();
+  for (const daily_price of [null, 276]) {
+    const pending = cardFields.renderCardFields(
+      makeHotel({ daily_price, price_details: { basis: 'display_unknown', current: 276 } }),
+      ['daily_price'],
+      helpers
+    );
+    assert.match(pending.compactItems.join(''), /展示报价（口径待核对）/);
+    assert.match(pending.compactItems.join(''), /¥276/);
+    assert.doesNotMatch(pending.compactItems.join(''), /日均价格/);
+  }
   const result = cardFields.renderCardFields(hotel, ALL_KEYS, helpers);
 
   assert.ok(Array.isArray(result.headerFieldItems), 'headerFieldItems should be an array');

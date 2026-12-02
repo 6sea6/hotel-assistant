@@ -13,6 +13,11 @@ const HOTEL_ALLOWED_FIELD_KEYS = new Set([
   ...HOTEL_EDITABLE_FIELDS.map((field) => field.key),
   ...HOTEL_SYSTEM_FIELDS.map((field) => field.key),
   'cancel_policy',
+  'price_details',
+  'sale_plan',
+  'match_details',
+  'query_context',
+  'dom_verification',
   'window_status'
 ]);
 
@@ -77,6 +82,13 @@ function normalizeHotelPayload(hotel = {}, existingHotel = {}) {
 
   normalized.total_price = normalizeNullableNumber(normalized.total_price);
   normalized.daily_price = normalizeNullableNumber(normalized.daily_price);
+  if (normalized.price_details?.basis === 'display_unknown') {
+    normalized.price_details = {
+      ...normalized.price_details,
+      current: normalized.price_details.current ?? normalized.daily_price
+    };
+    normalized.daily_price = null;
+  }
   normalized.days = normalizeNullableNumber(normalized.days);
   normalized.ctrip_score = normalizeNullableNumber(normalized.ctrip_score);
   normalized.ctrip_diamond_level = normalizeNullableNumber(normalized.ctrip_diamond_level);

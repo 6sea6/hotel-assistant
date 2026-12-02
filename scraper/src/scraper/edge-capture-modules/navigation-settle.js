@@ -253,6 +253,7 @@ async function settleRoomListWithEdgeRetry({
   getRoomTrackedUrlCount,
   getReadableRoomResponseCount,
   beforeSettleStep,
+  getRoomTarget,
   isCaptureComplete,
   centralizedRetry = false,
   settleRoomList = settleRoomListInEdgeSession,
@@ -279,6 +280,7 @@ async function settleRoomListWithEdgeRetry({
       getReadableRoomResponseCount,
       splitMainScroll: true,
       beforeSettleStep,
+      getRoomTarget,
       isCaptureComplete,
       signal,
       evaluateTimeoutMs: EDGE_SETTLE_EVALUATE_TIMEOUT_MS

@@ -1,0 +1,78 @@
+{
+  "observedDate": "2026-10-03",
+  "hotelId": 134191988,
+  "hotelName": "艺龙安云酒店(上海世博源杨思地铁站店)",
+  "checkIn": "2026-10-07",
+  "checkOut": "2026-10-09",
+  "nights": 2,
+  "adults": 3,
+  "rooms": 1,
+  "currency": "CNY",
+  "priceBasis": "页面标注均；未核实结算总价",
+  "rows": [
+    {
+      "adultIcons": 3,
+      "conditions": [
+        "无早餐",
+        "入住当天18:00前可免费取消",
+        "立即确认",
+        "在线付",
+        "Original price ¥369",
+        "Current price ¥276"
+      ],
+      "displayText": "无早餐\n入住当天18:00前可免费取消\n立即确认\n在线付\n黄金贵宾价\n折扣券\n\n3项优惠93\n\n¥369\n均\n¥276\n预订",
+      "occupancyLabel": "3人入住",
+      "partialMatch": "F",
+      "partialReason": null,
+      "saleRoomId": 1830914931
+    },
+    {
+      "adultIcons": 3,
+      "conditions": [
+        "2份早餐",
+        "入住当天18:00前可免费取消",
+        "立即确认",
+        "在线付",
+        "Original price ¥427",
+        "Current price ¥319"
+      ],
+      "displayText": "2份早餐\n入住当天18:00前可免费取消\n立即确认\n在线付\n黄金贵宾价\n折扣券\n\n3项优惠108\n\n¥427\n均\n¥319\n预订",
+      "occupancyLabel": "3人入住",
+      "partialMatch": "F",
+      "partialReason": null,
+      "saleRoomId": 1835655866
+    },
+    {
+      "adultIcons": 1,
+      "conditions": [
+        "无早餐",
+        "入住当天18:00前可免费取消",
+        "立即确认",
+        "在线付",
+        "Original price ¥274",
+        "Current price ¥205"
+      ],
+      "displayText": "无早餐\n入住当天18:00前可免费取消\n立即确认\n在线付\n黄金贵宾价\n折扣券\n\n3项优惠69\n\n¥274\n均\n¥205\n仅剩3间\n预订",
+      "occupancyLabel": "1人入住",
+      "partialMatch": "T",
+      "partialReason": "1",
+      "saleRoomId": 1830892334
+    },
+    {
+      "adultIcons": 1,
+      "conditions": [
+        "1份早餐",
+        "入住当天18:00前可免费取消",
+        "立即确认",
+        "在线付",
+        "Original price ¥303",
+        "Current price ¥226"
+      ],
+      "displayText": "1份早餐\n入住当天18:00前可免费取消\n立即确认\n在线付\n黄金贵宾价\n折扣券\n\n3项优惠77\n\n¥303\n均\n¥226\n仅剩3间\n预订",
+      "occupancyLabel": "1人入住",
+      "partialMatch": "T",
+      "partialReason": "1",
+      "saleRoomId": 1835637200
+    }
+  ]
+}

@@ -199,6 +199,12 @@ test('rule delete price threshold uses daily per-person price instead of total p
     },
     [
       { id: 1, total_price: 1200, daily_price: 600, room_count: 3 },
+      {
+        id: 'pending',
+        daily_price: 9000,
+        room_count: 3,
+        price_details: { basis: 'display_unknown', current: 9000 }
+      },
       { id: 2, total_price: 900, daily_price: 600, room_count: 2 },
       { id: 3, total_price: 520, daily_price: null, room_count: 2 },
       { id: 4, total_price: null, daily_price: 251 },

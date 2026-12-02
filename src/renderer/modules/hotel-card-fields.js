@@ -159,9 +159,14 @@ export const HOTEL_CARD_FIELDS = [
     key: 'daily_price',
     label: '日均价格',
     group: 'compact',
-    getValue: (hotel) => (hotel.daily_price ? String(hotel.daily_price) : null),
-    render: (value) =>
-      `<div class="info-item"><div class="info-label">日均价格</div><div class="info-value price">¥${escapeHtml(value)}</div></div>`
+    getValue: (hotel) =>
+      hotel.price_details?.basis === 'display_unknown'
+        ? String(hotel.price_details.current ?? hotel.daily_price ?? '') || null
+        : hotel.daily_price
+          ? String(hotel.daily_price)
+          : null,
+    render: (value, hotel) =>
+      `<div class="info-item"><div class="info-label">${hotel.price_details?.basis === 'display_unknown' ? '展示报价（口径待核对）' : '日均价格'}</div><div class="info-value price">¥${escapeHtml(value)}</div></div>`
   },
   {
     key: 'ctrip_score',

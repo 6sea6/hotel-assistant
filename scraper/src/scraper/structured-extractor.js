@@ -1,4 +1,10 @@
-const { normalizeText, pickFirst, toNumber, extractFirstMatch } = require('../utils');
+const {
+  normalizeText,
+  pickFirst,
+  toNumber,
+  extractFirstMatch,
+  differenceInDays
+} = require('../utils');
 const {
   buildMobileUrl,
   parseHotelIdFromUrl,
@@ -17,6 +23,9 @@ function deepClone(value) {
 }
 
 const ROOM_DEBUG_OMIT_KEYS = new Set([
+  // Mapping keys and tokens are not needed in persisted raw plan evidence.
+  'roomToken',
+  'skey',
   'faciltityInfo',
   'facilityInfo',
   'physicalFacilityList',
@@ -68,12 +77,6 @@ function unwrapPriceValue(value) {
   return null;
 }
 
-function collectPositivePriceCandidates(values) {
-  return values
-    .map((value) => unwrapPriceValue(value))
-    .filter((value) => value !== null && value > 0);
-}
-
 function extractOccupancyFromTagCollection(tags) {
   if (!Array.isArray(tags)) {
     return null;
@@ -114,84 +117,91 @@ function extractStructuredRecordOccupancy(record) {
   );
 }
 
-function extractStructuredRecordTotalPrice(record) {
-  if (!record || typeof record !== 'object') {
-    return null;
-  }
-
-  const preferredCandidates = collectPositivePriceCandidates([
-    record.totalPriceInfo && record.totalPriceInfo.total,
-    record.totalPriceInfo && record.totalPriceInfo.total && record.totalPriceInfo.total.content,
-    record.totalPriceInfo && record.totalPriceInfo.total && record.totalPriceInfo.total.amount,
-    record.priceInfo && record.priceInfo.totalPrice,
-    record.priceDetail && record.priceDetail.totalPrice,
-    record.subRoomInfo && record.subRoomInfo.totalPrice,
-    record.totalPrice,
-    record.payAmount
+function extractPriceEvidence(record = {}) {
+  const positive = (value) => {
+    const n = unwrapPriceValue(value);
+    return n > 0 ? n : null;
+  };
+  const choose = (fields) => {
+    for (const [source, value] of fields) {
+      const amount = positive(value);
+      if (amount !== null) return { amount, source };
+    }
+    return { amount: null, source: '' };
+  };
+  // Field precedence expresses meaning, not numerical order. Totals and discounts
+  // cannot participate in a minimum over displayed nightly prices.
+  const current = choose([
+    ['averagePrice', record.averagePrice],
+    ['priceInfo.averagePrice', record.priceInfo?.averagePrice],
+    ['displayPrice', record.displayPrice],
+    ['priceInfo.displayPrice', record.priceInfo?.displayPrice],
+    ['priceInfo.price', record.priceInfo?.price],
+    ['price', record.price],
+    ['subRoomInfo.displayPrice', record.subRoomInfo?.displayPrice]
   ]);
-  if (preferredCandidates.length > 0) {
-    return Math.min(...preferredCandidates);
-  }
-
-  const fallbackCandidates = collectPositivePriceCandidates([
-    record.comparingAmount,
-    record.priceInfo && record.priceInfo.comparingAmount
+  const total = choose([
+    ['totalPriceInfo.total', record.totalPriceInfo?.total],
+    ['priceInfo.totalPrice', record.priceInfo?.totalPrice],
+    ['priceDetail.totalPrice', record.priceDetail?.totalPrice],
+    ['subRoomInfo.totalPrice', record.subRoomInfo?.totalPrice],
+    ['totalPrice', record.totalPrice]
   ]);
-  if (fallbackCandidates.length > 0) {
-    return Math.min(...fallbackCandidates);
-  }
-
-  return null;
+  const original = choose([
+    ['originalPrice', record.originalPrice],
+    ['priceInfo.originalPrice', record.priceInfo?.originalPrice]
+  ]);
+  const conditions = (Array.isArray(record.tagInfoList) ? record.tagInfoList : [])
+    .map((tag) => normalizeText(pickFirst(tag.tagTitle, tag.title, tag.text, tag.content)))
+    .filter((text) => /会员|贵宾|专享|优惠|折扣|券|钻石价/.test(text));
+  return {
+    current: current.amount,
+    current_source: current.source,
+    basis: /averagePrice/.test(current.source) ? 'nightly_average' : 'display_unknown',
+    original: original.amount,
+    original_source: original.source,
+    explicit_total: total.amount,
+    total_source: total.source,
+    settlement_verified: false,
+    currency: normalizeText(record.currency || record.priceInfo?.currency),
+    qualification_context: 'current_session_unverified',
+    conditions
+  };
 }
 
-function extractStructuredRecordPrices(record) {
-  if (!record || typeof record !== 'object') {
-    return [];
-  }
+function extractPlanEvidence(physicalRoom = {}, saleRoom = {}, subRoom = {}) {
+  return {
+    physicalRoomId: String(
+      pickFirst(physicalRoom.id, physicalRoom.physicalRoomId, saleRoom.physicalRoomId, '')
+    ),
+    saleRoomId: String(pickFirst(saleRoom.saleRoomId, saleRoom.id, subRoom.sRoomId, '')),
+    rateKey: /^\d+$/.test(String(subRoom.skey || '')) ? String(subRoom.skey) : '',
+    breakfast: normalizeText(saleRoom.mealInfo?.title || saleRoom.breakfast),
+    payment: normalizeText(
+      saleRoom.payInfo?.title || saleRoom.paymentInfo?.title || saleRoom.payment
+    ),
+    cancellation: saleRoom.cancelInfo || null
+  };
+}
 
-  const directCandidates = [
-    record.totalPrice,
-    record.payAmount,
-    record.discountPrice,
-    record.salePrice,
-    record.displayPrice,
-    record.minPrice,
-    record.averagePrice,
-    record.price,
-    record.priceInfo && record.priceInfo.totalPrice,
-    record.priceInfo && record.priceInfo.payAmount,
-    record.priceInfo && record.priceInfo.displayPrice,
-    record.priceInfo && record.priceInfo.price,
-    record.totalPriceInfo && record.totalPriceInfo.total,
-    record.totalPriceInfo && record.totalPriceInfo.total && record.totalPriceInfo.total.content,
-    record.totalPriceInfo && record.totalPriceInfo.total && record.totalPriceInfo.total.amount,
-    record.priceDetail && record.priceDetail.totalPrice,
-    record.priceDetail && record.priceDetail.payAmount,
-    record.subRoomInfo && record.subRoomInfo.displayPrice,
-    record.subRoomInfo && record.subRoomInfo.totalPrice
-  ]
-    .map((value) => unwrapPriceValue(value))
-    .filter((value) => value !== null && value > 0);
-
-  if (Array.isArray(record.subRoomList)) {
-    for (const subRoom of record.subRoomList) {
-      directCandidates.push(
-        ...[
-          subRoom && subRoom.displayPrice,
-          subRoom && subRoom.totalPrice,
-          subRoom && subRoom.price,
-          subRoom && subRoom.priceInfo && subRoom.priceInfo.displayPrice,
-          subRoom && subRoom.priceInfo && subRoom.priceInfo.totalPrice,
-          subRoom && subRoom.priceInfo && subRoom.priceInfo.price,
-          subRoom && subRoom.totalPriceInfo && subRoom.totalPriceInfo.total
-        ]
-          .map((value) => unwrapPriceValue(value))
-          .filter((value) => value !== null && value > 0)
-      );
-    }
-  }
-
-  return [...new Set(directCandidates)].sort((left, right) => left - right);
+function extractMatchEvidence(record, partition = '') {
+  const flag = record?.is_notsatisfied;
+  const status =
+    flag === true || flag === 'T' ? 'partial' : flag === false || flag === 'F' ? 'full' : 'unknown';
+  return {
+    status,
+    partition,
+    source:
+      flag === undefined
+        ? partition
+          ? 'api_partition_unverified'
+          : 'unknown'
+        : 'api_is_notsatisfied_unverified',
+    reason_code: record?.notsatisfied_type ?? null,
+    reason: normalizeText(record?.notsatisfiedReason || record?.notSatisfiedReason),
+    // Preserve the observed code without inventing its meaning.
+    mapping_verified: false
+  };
 }
 
 function collectVisiblePhysicalRoomIds(record) {
@@ -320,7 +330,7 @@ function hasFallbackVisibilityEvidence(physicalRoom, saleRoom, visiblePhysicalRo
   );
 }
 
-function buildCandidateFromRoomMapping(physicalRoom, saleRoom, subRoom, source) {
+function buildCandidateFromRoomMapping(physicalRoom, saleRoom, subRoom, source, partition = '') {
   if (isFoldedRoomRecord(subRoom)) {
     return null;
   }
@@ -344,12 +354,11 @@ function buildCandidateFromRoomMapping(physicalRoom, saleRoom, subRoom, source) 
     subRoom
   };
   const snippet = normalizeText(JSON.stringify(stripRoomDebugPayload(rawRecord)));
-  const prices = [
-    ...extractStructuredRecordPrices(physicalRoom),
-    ...extractStructuredRecordPrices(saleRoom),
-    ...extractStructuredRecordPrices(subRoom)
-  ];
-  const effectivePrices = [...new Set(prices)].sort((left, right) => left - right);
+  const salePrice = extractPriceEvidence(saleRoom || {});
+  const subPrice = extractPriceEvidence(subRoom || {});
+  const priceEvidence = salePrice.current !== null ? salePrice : subPrice;
+  const totalEvidence = salePrice.explicit_total !== null ? salePrice : subPrice;
+  const effectivePrices = priceEvidence.current !== null ? [priceEvidence.current] : [];
   const isPriceLocked = Boolean(
     (saleRoom && saleRoom.bookingStatusInfo && saleRoom.bookingStatusInfo.isHidePrice) ||
     /登录看低价|解锁优惠/.test(snippet)
@@ -363,7 +372,10 @@ function buildCandidateFromRoomMapping(physicalRoom, saleRoom, subRoom, source) 
       (subRoom && (subRoom.key || subRoom.sRoomId || subRoom.skey || subRoom.roomToken))
     );
 
-  if (!hasRoomIdentity || (!isPriceLocked && effectivePrices.length === 0)) {
+  if (
+    !hasRoomIdentity ||
+    (!isPriceLocked && effectivePrices.length === 0 && totalEvidence.explicit_total === null)
+  ) {
     return null;
   }
 
@@ -371,11 +383,7 @@ function buildCandidateFromRoomMapping(physicalRoom, saleRoom, subRoom, source) 
   const cancelPolicy = cancelInfo && cancelInfo.title ? normalizeText(cancelInfo.title) : '';
   const windowInfo = physicalRoom && physicalRoom.windowInfo ? physicalRoom.windowInfo : null;
   const windowStatus = windowInfo && windowInfo.title ? normalizeText(windowInfo.title) : '';
-  const totalPrice = pickFirst(
-    extractStructuredRecordTotalPrice(saleRoom),
-    extractStructuredRecordTotalPrice(subRoom),
-    extractStructuredRecordTotalPrice(physicalRoom)
-  );
+  const totalPrice = totalEvidence.explicit_total;
 
   return normalizeRoomCandidate({
     title,
@@ -389,6 +397,13 @@ function buildCandidateFromRoomMapping(physicalRoom, saleRoom, subRoom, source) 
     prices: effectivePrices,
     price: effectivePrices.length > 0 ? effectivePrices[0] : null,
     total_price: totalPrice,
+    price_details: {
+      ...priceEvidence,
+      explicit_total: totalPrice,
+      total_source: totalEvidence.total_source
+    },
+    sale_plan: extractPlanEvidence(physicalRoom || {}, saleRoom || {}, subRoom || {}),
+    match_details: extractMatchEvidence(saleRoom, partition),
     area: pickFirst(
       physicalRoom && physicalRoom.area,
       physicalRoom && physicalRoom.roomArea,
@@ -414,13 +429,18 @@ function collectCandidatesFromRoomMapping(record, source = 'api-json') {
   const referencedSaleRoomKeys = new Set();
   const visiblePhysicalRoomIds = collectVisiblePhysicalRoomIds(record);
   if (Array.isArray(record.roomList)) {
-    groups.push(...record.roomList);
+    groups.push(...record.roomList.map((group) => ({ group, partition: 'roomList' })));
   }
   if (record.compensatedRooms && Array.isArray(record.compensatedRooms.roomList)) {
-    groups.push(...record.compensatedRooms.roomList);
+    groups.push(
+      ...record.compensatedRooms.roomList.map((group) => ({
+        group,
+        partition: 'compensatedRooms.roomList'
+      }))
+    );
   }
 
-  for (const group of groups) {
+  for (const { group, partition } of groups) {
     const physicalRoomId = String(
       group && pickFirst(group.key, group.physicalRoomId, group.id, '')
     );
@@ -437,10 +457,16 @@ function collectCandidatesFromRoomMapping(record, source = 'api-json') {
         subRoom && subRoom.roomToken
       );
       if (saleRoomKey) {
-        referencedSaleRoomKeys.add(saleRoomKey);
+        referencedSaleRoomKeys.add(String(saleRoomKey));
       }
       const saleRoom = record.saleRoomMap[saleRoomKey] || null;
-      const candidate = buildCandidateFromRoomMapping(physicalRoom, saleRoom, subRoom, source);
+      const candidate = buildCandidateFromRoomMapping(
+        physicalRoom,
+        saleRoom,
+        subRoom,
+        source,
+        partition
+      );
       if (candidate) {
         candidates.push(candidate);
       }
@@ -537,7 +563,8 @@ function buildRoomCandidateFromRecord(record, source = '') {
     /大床房|双床房|家庭房|三人房|三床房|套房|标准房|高级房|豪华房|商务房|景观房|特惠房|精品房|影音房|棋牌/i.test(
       title
     );
-  const structuredPriceCandidates = extractStructuredRecordPrices(record);
+  const priceEvidence = extractPriceEvidence(record);
+  const structuredPriceCandidates = priceEvidence.current !== null ? [priceEvidence.current] : [];
   const isPriceLocked = Boolean(
     (record.bookingStatusInfo && record.bookingStatusInfo.isHidePrice) ||
     /登录看低价|解锁优惠/.test(snippet)
@@ -566,7 +593,13 @@ function buildRoomCandidateFromRecord(record, source = '') {
       record.roomToken ||
       record.roomNo);
 
-  if (!hasRoomIdentity || (!isPriceLocked && filteredPrices.length === 0 && prices.length === 0)) {
+  if (
+    !hasRoomIdentity ||
+    (!isPriceLocked &&
+      filteredPrices.length === 0 &&
+      prices.length === 0 &&
+      priceEvidence.explicit_total === null)
+  ) {
     return null;
   }
 
@@ -576,15 +609,18 @@ function buildRoomCandidateFromRecord(record, source = '') {
   const cancelPolicy = cancelInfo && cancelInfo.title ? normalizeText(cancelInfo.title) : '';
   const windowInfo = record && record.windowInfo ? record.windowInfo : null;
   const windowStatus = windowInfo && windowInfo.title ? normalizeText(windowInfo.title) : '';
-  const totalPrice = extractStructuredRecordTotalPrice(record);
+  const totalPrice = priceEvidence.explicit_total;
 
   return normalizeRoomCandidate({
     title,
     text: snippet,
     occupancy: pickFirst(extractStructuredRecordOccupancy(record), inferOccupancy(title, snippet)),
     prices: effectivePrices,
-    price: effectivePrices[0],
+    price: effectivePrices[0] ?? null,
     total_price: totalPrice,
+    price_details: { ...priceEvidence, current: effectivePrices[0] ?? null },
+    sale_plan: extractPlanEvidence(record, record),
+    match_details: extractMatchEvidence(record),
     area: pickFirst(
       record.area,
       record.roomArea,
@@ -614,19 +650,54 @@ function collectRoomCandidatesFromPayload(payload, template, seen = new Set()) {
   if (mappedCandidates.length > 0) {
     candidates.push(...mergeRoomCandidates(mappedCandidates));
   }
-  const directCandidate = buildRoomCandidateFromRecord(record, 'api-json');
+  const directCandidate =
+    record.saleRoomMap && record.physicRoomMap
+      ? null
+      : buildRoomCandidateFromRecord(record, 'api-json');
   if (directCandidate) {
     candidates.push(directCandidate);
   }
 
-  if (Array.isArray(record.roomList) && record.saleRoomMap && record.physicRoomMap) {
-    const roomList = collectCandidatesFromRoomMapping(record, 'edge-cdp');
-    candidates.push(...mergeRoomCandidates(roomList));
-  }
-
-  for (const value of Object.values(record)) {
+  for (const [key, value] of Object.entries(record)) {
+    // Mapping children are already extracted as whole plans. Recursing into them
+    // would lose both their partition and plan boundary.
+    if (
+      record.saleRoomMap &&
+      record.physicRoomMap &&
+      ['roomList', 'compensatedRooms', 'saleRoomMap', 'physicRoomMap'].includes(key)
+    )
+      continue;
     if (value && typeof value === 'object') {
       candidates.push(...collectRoomCandidatesFromPayload(value, template, seen));
+    }
+  }
+  const queryContext = {
+    check_in: template?.check_in_date || null,
+    check_out: template?.check_out_date || null,
+    adults: template?.room_count ?? null,
+    rooms: template?.rooms ?? null,
+    children: template?.children ?? null,
+    nights:
+      differenceInDays(template?.check_in_date, template?.check_out_date) || template?.days || null,
+    url: template?.ctrip_url || '',
+    sampled_at: template?.sampled_at || new Date().toISOString()
+  };
+  for (const candidate of candidates) {
+    candidate.query_context = queryContext;
+    if (
+      candidate.price === null &&
+      candidate.total_price > 0 &&
+      queryContext.nights > 0 &&
+      !candidate.price_locked
+    ) {
+      candidate.price = Number((candidate.total_price / queryContext.nights).toFixed(2));
+      candidate.prices = [candidate.price];
+      candidate.price_details = {
+        ...candidate.price_details,
+        current: candidate.price,
+        basis: 'derived_nightly_average',
+        current_source: 'explicit_total_divided_by_nights'
+      };
     }
   }
 

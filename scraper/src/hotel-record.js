@@ -17,14 +17,11 @@ function normalizeRouteText(value) {
     .trim();
 }
 
-function buildRoomTotalPrice(room, days) {
+function buildRoomTotalPrice(room) {
+  // A multiplication of the displayed average is an estimate, never a total
+  // observed on the site. Existing records with explicit totals remain readable.
   const explicitTotalPrice = toNumber(room && room.total_price);
-  if (explicitTotalPrice !== null) {
-    return explicitTotalPrice;
-  }
-
-  const dailyPrice = toNumber(room && room.price);
-  return dailyPrice !== null && days ? Number((dailyPrice * days).toFixed(2)) : dailyPrice;
+  return explicitTotalPrice > 0 ? explicitTotalPrice : null;
 }
 
 function appendUniqueNote(parts, value) {
@@ -68,6 +65,15 @@ function buildNotes(
   for (const detailNote of roomDetails.noteParts || []) {
     appendUniqueNote(parts, detailNote);
   }
+  const priceBasis = room.price_details?.basis;
+  if (room.price != null && room.total_price == null) {
+    appendUniqueNote(parts, '价格口径：当前展示价；结算总价未核实。');
+  }
+  if (priceBasis === 'nightly_average') appendUniqueNote(parts, '当前价为每晚均价。');
+  if (priceBasis === 'display_unknown') appendUniqueNote(parts, '展示价口径待核对。');
+  for (const condition of room.price_details?.conditions || []) appendUniqueNote(parts, condition);
+  if (room.dom_verification?.status === 'conflict')
+    appendUniqueNote(parts, '方案证据冲突，待复核。');
 
   if (selectedRoomLocked) {
     appendUniqueNote(
@@ -113,8 +119,22 @@ function createRecordContext(template, transit, matchedTemplate, now = new Date(
 
 function buildRecordFromRoom(template, scraped, matchedTemplate, room, context, options = {}) {
   const roomDetails = extractRoomOutputDetails(room);
-  const dailyPrice = toNumber(room && room.price);
-  const totalPrice = buildRoomTotalPrice(room, context.days);
+  const displayPrice = toNumber(room && room.price);
+  const dailyPrice = room.price_details?.basis === 'display_unknown' ? null : displayPrice;
+  const totalPrice = buildRoomTotalPrice(room);
+  const priceDetails = {
+    ...(room.price_details || { basis: 'legacy_display', current: displayPrice }),
+    current: displayPrice,
+    explicit_total: totalPrice,
+    estimated_total:
+      dailyPrice > 0 &&
+      context.days > 0 &&
+      (!room.price_details || room.price_details.basis === 'nightly_average')
+        ? Number((dailyPrice * context.days).toFixed(2))
+        : null,
+    estimate_source: 'displayed_nightly_price_times_nights',
+    settlement_verified: false
+  };
   const roomOccupancy = toNumber(room && room.occupancy);
   const templateRoomCount =
     toNumber(
@@ -128,6 +148,19 @@ function buildRecordFromRoom(template, scraped, matchedTemplate, room, context, 
     website: template && template.ctrip_url,
     total_price: totalPrice,
     daily_price: dailyPrice,
+    price_details: priceDetails,
+    sale_plan: room.sale_plan || null,
+    match_details: room.match_details || null,
+    dom_verification: room.dom_verification || null,
+    query_context: {
+      ...(room.query_context || {}),
+      check_in: template?.check_in_date || null,
+      check_out: template?.check_out_date || null,
+      nights: context.days || null,
+      adults: template?.room_count || null,
+      url: template?.ctrip_url || '',
+      sampled_at: room.query_context?.sampled_at || context.now
+    },
     check_in_date: (template && template.check_in_date) || null,
     check_out_date: (template && template.check_out_date) || null,
     days: context.days || null,

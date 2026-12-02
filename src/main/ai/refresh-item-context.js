@@ -313,7 +313,11 @@ function preserveRefreshFields(newHotel, oldHotel = {}) {
   if (oldHotel.is_favorite !== undefined) {
     preserved.is_favorite = oldHotel.is_favorite;
   }
-  if (oldHotel.notes !== undefined && !isStaleRefreshFailureNote(oldHotel.notes)) {
+  const samePlan =
+    !newHotel.sale_plan ||
+    !oldHotel.sale_plan ||
+    JSON.stringify(newHotel.sale_plan) === JSON.stringify(oldHotel.sale_plan);
+  if (samePlan && oldHotel.notes !== undefined && !isStaleRefreshFailureNote(oldHotel.notes)) {
     preserved.notes = oldHotel.notes;
   }
   return {
@@ -400,7 +404,7 @@ async function mapRefreshPreparedResult({ preparedResult, url, hotelName, meta }
     const roomType = String(hotel.room_type || '').trim();
     const originalRoomType = String(hotel.original_room_type || roomType).trim();
     if (!roomType && !originalRoomType) return '';
-    return `${roomType}\u0000${originalRoomType}`;
+    return `${roomType}\u0000${originalRoomType}\u0000${hotel.sale_plan ? JSON.stringify(hotel.sale_plan) : ''}`;
   };
   const oldRoomIdentities = new Set(existingHotels.map(buildRoomIdentity).filter(Boolean));
   const preservedByExactRoom = new Map();
@@ -409,7 +413,7 @@ async function mapRefreshPreparedResult({ preparedResult, url, hotelName, meta }
     const roomType = (oldHotel.room_type || '').trim();
     const originalRoomType = (oldHotel.original_room_type || '').trim();
     if (roomType || originalRoomType) {
-      preservedByExactRoom.set(`${roomType}\u0000${originalRoomType}`, oldHotel);
+      preservedByExactRoom.set(buildRoomIdentity(oldHotel), oldHotel);
     }
     if (!preservedByRoomType.has(roomType)) {
       preservedByRoomType.set(roomType, oldHotel);
@@ -418,9 +422,8 @@ async function mapRefreshPreparedResult({ preparedResult, url, hotelName, meta }
 
   const refreshedHotels = newHotels.map((newHotel) => {
     const roomType = (newHotel.room_type || '').trim();
-    const originalRoomType = (newHotel.original_room_type || '').trim();
     const oldHotel =
-      preservedByExactRoom.get(`${roomType}\u0000${originalRoomType}`) ||
+      preservedByExactRoom.get(buildRoomIdentity(newHotel)) ||
       preservedByRoomType.get(roomType) ||
       firstHotel;
     return preserveRefreshFields(newHotel, oldHotel);

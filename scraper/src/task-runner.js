@@ -444,7 +444,6 @@ async function runHotelImportTask(rawArgs = {}, options = {}) {
         appVersion: appVersion(),
         captureStrategy: args['capture-strategy'] || 'browser_first'
       });
-      if (accessController?.issue?.requiresUserAction) accessController.assertAllowed();
       perf.event('capture_policy', {
         policy_version: POLICY_VERSION,
         scraper_module: __filename,
@@ -482,6 +481,7 @@ async function runHotelImportTask(rawArgs = {}, options = {}) {
 
       try {
         assertNotCancelled(signal);
+        if (accessController?.issue?.requiresUserAction) accessController.assertAllowed();
         if (autoEdge) {
           if (autoEdgeRuntime && autoEdgeRuntime.userDataDir) {
             effectiveTemplate.edge_user_data_dir = autoEdgeRuntime.userDataDir;
@@ -506,7 +506,7 @@ async function runHotelImportTask(rawArgs = {}, options = {}) {
               emit('edge:login-required', '首次采集需要登录携程后继续', {
                 reason: '未检测到可复用的携程登录资料。',
                 instruction:
-                  '程序会打开一个可见浏览器窗口。请在窗口中登录携程，确认酒店页能看到价格后关闭该窗口，当前采集任务会自动继续。'
+                  '请在打开的浏览器中登录携程，进入目标酒店页，看到具体房价后点击页面右下角的恢复采集按钮。直接关闭窗口会保持暂停。'
               });
               const manualStarted = Date.now();
               const loginPrepResult = await runInteractiveEdgeLoginPrep({
@@ -524,10 +524,10 @@ async function runHotelImportTask(rawArgs = {}, options = {}) {
                 loginPrepResult.userConfirmed &&
                 loginPrepResult.pageVerified
               ) {
-                emit('edge:login-done', '携程登录窗口已关闭，继续后台采集');
+                emit('edge:login-done', '房价可见且已确认，继续后台采集');
               } else {
                 emit('edge:login-unconfirmed', '携程登录窗口已关闭，但尚未确认登录态', {
-                  instruction: '请重新执行采集，并在弹出的浏览器窗口中完成携程登录后再关闭窗口。'
+                  instruction: '请重试并在目标酒店页确认具体房价，再点击页面右下角的恢复采集按钮。'
                 });
                 accessController?.report({ login: true, source: 'login_prep_unconfirmed' });
                 accessController?.assertAllowed();
@@ -558,7 +558,7 @@ async function runHotelImportTask(rawArgs = {}, options = {}) {
         if (args.inputMode === 'address' && !addressQuery) {
           throw new Error('请输入地址或目的地。');
         }
-        if (addressQuery) {
+        if (addressQuery && !checkpoint.expandedInputs) {
           emit('address-search:start', `正在用地址搜索携程列表页：${addressQuery}`);
           const resolvedAddressUrl = await perf.runPhase('address_search', { taskId }, async () =>
             accessController
@@ -586,6 +586,9 @@ async function runHotelImportTask(rawArgs = {}, options = {}) {
             addressQuery,
             resolvedUrl: resolvedAddressUrl
           });
+        } else if (addressQuery && checkpoint.expandedInputs?.requestedUrls?.length) {
+          args.url = checkpoint.expandedInputs.requestedUrls[0];
+          effectiveTemplate.ctrip_url = args.url;
         }
 
         emit('list:start', '正在解析携程链接与列表页候选', {
@@ -609,6 +612,7 @@ async function runHotelImportTask(rawArgs = {}, options = {}) {
               args.listCandidateCacheTtlMs ?? args['list-candidate-cache-ttl-ms'] ?? 15 * 60 * 1000
           });
         });
+        checkpoint.expandedInputs = expandedInputs;
         logListCandidateFilterDiagnostics(perf, expandedInputs);
         emit('list:done', '携程链接与列表页候选解析完成', {
           summary: describeExpandedInput(expandedInputs),

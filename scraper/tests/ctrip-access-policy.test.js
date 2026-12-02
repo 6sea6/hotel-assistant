@@ -28,6 +28,7 @@ test('Retry-After honors seconds and HTTP date beyond local backoff cap', () => 
   assert.equal(retryAfterMs({ 'Retry-After': '120' }, now), 120000);
   assert.equal(retryAfterMs({ 'retry-after': 'Tue, 29 Sep 2026 00:02:00 GMT' }, now), 120000);
   assert.equal(retryAfterMs({ 'Retry-After': 'invalid' }, now), null);
+  assert.ok(Number.isFinite(retryAfterMs({ 'Retry-After': '9'.repeat(400) }, now)));
   assert.equal(classifyAccessIssue({ httpStatus: 429, headers: {} }, now).resumeAt, now + 60000);
 });
 
@@ -312,4 +313,183 @@ test('desktop timing includes cleanup, writeback and pauses without double subtr
   assert.equal(result.performance.totalMs, 900);
   assert.equal(result.performance.manualWaitMs, 220);
   assert.equal(result.performance.activeMs, 300);
+});
+
+test('concurrent rate-limit reports preserve the longest server cooldown', () => {
+  let now = 1000;
+  const controller = new CtripAccessController({ now: () => now });
+  controller.report({ httpStatus: 429, headers: { 'Retry-After': '120' } });
+  now += 1000;
+  controller.report({ httpStatus: 429, headers: { 'Retry-After': '1' } });
+  assert.equal(controller.issue.resumeAt, 121000);
+  controller.report({ httpStatus: 429, headers: { 'Retry-After': '240' } });
+  assert.equal(controller.issue.resumeAt, 242000);
+});
+
+test('manual confirmation preserves the server deadline across signals and restarts', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ctrip-mixed-pause-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const limit = { httpStatus: 429, headers: { 'Retry-After': '15' } };
+  for (const [index, signals] of [
+    [limit, { login: true }],
+    [{ challenge: true }, limit],
+    [{ ...limit, businessCode: 203 }]
+  ].entries()) {
+    let now = 1000;
+    const config = {
+      statePath: path.join(dir, String(index)),
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      }
+    };
+    const original = new CtripAccessController(config);
+    for (const signal of signals) original.report(signal);
+    original.report({ httpStatus: 429, headers: { 'Retry-After': '3' } });
+    const paused = new CtripAccessController(config);
+    assert.equal(paused.issue.requiresUserAction, true);
+    assert.equal(paused.issue.resumeAt, 16000);
+    assert.equal(paused.confirmRecovery({ userConfirmed: true, pageVerified: true }), true);
+    assert.equal(paused.metrics.recoveries, 0);
+    assert.throws(() => paused.assertAllowed(), { code: 'CTRIP_ACCESS_PAUSED' });
+    const resumed = new CtripAccessController(config);
+    await Promise.all(
+      [0, 1].map(() =>
+        resumed.run(async () => {
+          assert.equal(now, 16000);
+        })
+      )
+    );
+    assert.equal(resumed.metrics.recoveries, 1);
+    const finished = new CtripAccessController(config);
+    assert.equal(finished.rateLimitUntil, null);
+    assert.equal(finished.issue, null);
+  }
+});
+
+test('the manual browser waits for a legacy 429 and any extension before opening', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ctrip-legacy-pause-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const statePath = path.join(dir, 'state.json');
+  const limit = { httpStatus: 429, headers: { 'Retry-After': '10' } };
+  fs.writeFileSync(statePath, JSON.stringify({ accessIssue: classifyAccessIssue(limit, 0) }));
+  const waits = [];
+  let now = 0;
+  const controller = new CtripAccessController({
+    statePath,
+    now: () => now,
+    sleep: async (ms) => {
+      waits.push(ms);
+      now += ms;
+      if (waits.length === 1) controller.report(limit);
+    }
+  });
+  await controller.waitForInteractiveVisit();
+  assert.deepEqual(waits, [10000, 10000]);
+  assert.equal(now, 20000);
+  assert.equal(controller.issue.kind, 'rate_limited');
+  assert.equal(controller.metrics.recoveries, 0);
+});
+
+test('a late successful browser result is rejected after user cancellation', async () => {
+  const controller = new CtripAccessController();
+  const abort = new AbortController();
+  await assert.rejects(
+    controller.run(
+      async () => {
+        abort.abort();
+        return { price: 300 };
+      },
+      { signal: abort.signal }
+    ),
+    { name: 'AbortError' }
+  );
+  assert.equal(controller.metrics.recoveries, 0);
+  assert.equal(controller.listeners.size, 0);
+});
+
+test('failed probe persistence leaves no lock and blocks later operations', async () => {
+  const controller = new CtripAccessController();
+  controller.report({ httpStatus: 429, headers: { 'Retry-After': '0' } });
+  controller.persist = () => {
+    throw new Error('disk full');
+  };
+  let calls = 0;
+  await assert.rejects(
+    controller.run(async () => {
+      calls += 1;
+    }),
+    /disk full/
+  );
+  assert.equal(controller.probing, false);
+  assert.equal(controller.issue.requiresUserAction, true);
+  assert.throws(
+    () => controller.confirmRecovery({ userConfirmed: true, pageVerified: true }),
+    /disk full/
+  );
+  await assert.rejects(
+    controller.run(async () => {
+      calls += 1;
+    }),
+    { code: 'CTRIP_ACCESS_PAUSED' }
+  );
+  assert.equal(calls, 0);
+});
+
+test('probe cancellation releases waiting callers even when saving state fails', async () => {
+  const controller = new CtripAccessController();
+  controller.report({ httpStatus: 429, headers: { 'Retry-After': '0' } });
+  const abort = new AbortController();
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const first = controller.run(
+    async () => {
+      await gate;
+      return 'late';
+    },
+    { signal: abort.signal }
+  );
+  let nextCalls = 0;
+  const second = controller.run(async () => {
+    nextCalls += 1;
+  });
+  const firstRejected = assert.rejects(first, /disk full/);
+  const secondRejected = assert.rejects(second, { code: 'CTRIP_ACCESS_PAUSED' });
+  controller.persist = () => {
+    throw new Error('disk full');
+  };
+  abort.abort();
+  release();
+  await Promise.all([firstRejected, secondRejected]);
+  assert.equal(controller.probing, false);
+  assert.equal(nextCalls, 0);
+  assert.equal(controller.listeners.size, 0);
+});
+
+test('cancellation at the end of cooldown prevents the recovery probe', async () => {
+  const abort = new AbortController();
+  let now = 0;
+  const controller = new CtripAccessController({
+    now: () => now,
+    sleep: async (ms) => {
+      now += ms;
+      abort.abort();
+    }
+  });
+  controller.report({ httpStatus: 429, headers: { 'Retry-After': '1' } });
+  let calls = 0;
+  await assert.rejects(
+    controller.run(
+      async () => {
+        calls += 1;
+      },
+      { signal: abort.signal }
+    ),
+    { name: 'AbortError' }
+  );
+  assert.equal(calls, 0);
+  assert.equal(controller.probing, false);
+  assert.equal(controller.issue.probeAttempted, undefined);
 });

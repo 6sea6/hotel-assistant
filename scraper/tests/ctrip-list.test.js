@@ -450,6 +450,39 @@ test('parseListPageCandidatesFromHtml reads embedded JSON and emits normalized c
   );
 });
 
+test('list cards keep their own linked booking conditions when another source only supplies a hotel ID', () => {
+  const list =
+    'https://hotels.ctrip.com/hotels/list?cityId=2&checkIn=2026-12-10&crn=1&curr=CNY&barcurr=USD&detailFilters=listOnly';
+  const html = `
+    <script type="application/json">{"hotelList":[{"hotelId":"7801","hotelName":"示例酒店"}]}</script>
+    <div data-hotel-id="7801">
+      <a href="/hotels/7802.html">另一家酒店</a>
+      <a href="/hotels/detail/?hotelId=7801&amp;detailFilters=first&amp;roomQuantity=2">示例酒店</a>
+      <a href="/hotels/detail/?hotelId=7801&amp;detailFilters=second&amp;curr=HKD">示例酒店</a>
+    </div>`;
+  const candidates = parseListPageCandidatesFromHtml(html, list);
+  const urls = filterListPageCandidates(candidates)
+    .selected.filter((hotel) => hotel.hotelId === '7801')
+    .map((hotel) => new URL(hotel.detailUrl).searchParams);
+  assert.deepEqual(
+    urls.map((query) => query.get('detailFilters')),
+    ['first', 'second']
+  );
+  assert.equal(urls[0].get('roomQuantity'), '2');
+  assert.equal(urls[0].has('crn'), false);
+  assert.equal(urls[0].get('curr'), 'CNY');
+  assert.equal(urls[0].get('barcurr'), 'USD');
+  assert.equal(urls[1].get('crn'), '1');
+  assert.equal(urls[1].get('curr'), 'HKD');
+  assert.equal(urls[1].has('barcurr'), false);
+  assert.ok(urls.every((query) => query.get('checkIn') === '2026-12-10'));
+  const bare = new URL(candidates.find((hotel) => hotel.hotelId === '7802').detailUrl);
+  assert.equal(bare.searchParams.get('crn'), '1');
+  assert.equal(bare.searchParams.get('curr'), 'CNY');
+  assert.equal(bare.searchParams.get('barcurr'), 'USD');
+  assert.equal(bare.searchParams.has('detailFilters'), false);
+});
+
 test('parseListPageCandidatesFromHtml reads Ctrip fetchHotelList JSON payloads', () => {
   const html = `
     <html>
@@ -1067,6 +1100,71 @@ test('expandCtripHotelInputs expands list URLs to ordered detail URLs', async ()
   assert.equal(expanded.summary.expandedHotelCount, 2);
 });
 
+test('list quota counts newly queued stays, preserves explicit details and stops after reaching the target', async () => {
+  const listUrl = (cityId, checkIn) =>
+    `https://hotels.ctrip.com/hotels/list?cityId=${cityId}&checkIn=${checkIn}`;
+  const first = listUrl(71, '2026-12-10');
+  const otherStay = listUrl(72, '2026-12-12');
+  const overlap = listUrl(73, '2026-12-10');
+  const unused = listUrl(74, '2026-12-10');
+  const explicit = 'https://hotels.ctrip.com/hotels/7901.html?checkIn=2026-12-10';
+  const reads = [];
+  const options = {
+    browserFirst: true,
+    autoEdge: true,
+    captureListHtmlPagesWithEdge: async ([url], _session, { onPage }) => {
+      const frames =
+        url === first
+          ? [['7901', '7902']]
+          : url === overlap
+            ? [['7902'], ['7903', '7904']]
+            : [['7902']];
+      const pages = [];
+      for (const ids of frames) {
+        reads.push([url, ids]);
+        const html = buildListHtml(ids.map((id) => ({ id, name: `酒店${id}` })));
+        const page = { url, html };
+        pages.push(page);
+        if (!(await onPage(page)).continue) break;
+      }
+      return { pages };
+    }
+  };
+  // A previous task cached only the first hotel of this list.
+  await expandCtripHotelInputs({ url: overlap }, {}, { desiredHotelCount: 1 }, options);
+  reads.length = 0;
+  const expanded = await expandCtripHotelInputs(
+    { urls: [first, otherStay, overlap, unused, explicit] },
+    {},
+    { desiredHotelCount: 3 },
+    options
+  );
+  assert.deepEqual(
+    reads.map(([url]) => url),
+    [first, otherStay, overlap, overlap]
+  );
+  assert.deepEqual(
+    expanded.hotelInputs.map(({ hotelId, url, source }) => [
+      hotelId,
+      new URL(url).searchParams.get('checkIn'),
+      source
+    ]),
+    [
+      ['7902', '2026-12-10', 'list-prefilter'],
+      ['7902', '2026-12-12', 'list-prefilter'],
+      ['7903', '2026-12-10', 'list-prefilter'],
+      ['7901', '2026-12-10', 'detail-input']
+    ]
+  );
+  assert.deepEqual(
+    expanded.listResults.map((result) => result.selected.length),
+    [1, 1, 1]
+  );
+  assert.equal(expanded.summary.listSelectedCount, 3);
+  assert.equal(expanded.summary.detailInputCount, 1);
+  assert.deepEqual(expanded.skippedUrls, [{ url: unused, reason: 'desired_hotel_count_reached' }]);
+});
+
 test('expandCtripHotelInputs merges Ctrip URL filters before collecting list pages', async () => {
   const calls = [];
   await expandCtripHotelInputs(
@@ -1341,13 +1439,32 @@ test('collectListPageCandidates Edge fallback accepts multiple scroll snapshots 
   }
 });
 
-test('captureListHtmlPagesWithEdge keeps scrolling while unique list candidates grow', async (t) => {
+test('captureListHtmlPagesWithEdge reads initial cards before scrolling their container for more', async (t) => {
   if (process.platform !== 'win32') {
     t.skip('Edge CDP list fallback is Windows-only');
     return;
   }
 
   let evaluateCalls = 0;
+  const body = { innerText: '酒店列表', scrollTop: 0 };
+  const root = { scrollHeight: 1200, clientHeight: 900, scrollTop: 0 };
+  const pane = { clientHeight: 400, scrollHeight: 1600, scrollTop: 0, parentElement: body };
+  const document = {
+    body,
+    documentElement: root,
+    scrollingElement: root,
+    querySelectorAll() {
+      // The first movement still exposes the same two cards.
+      const start = Math.min(2, Math.max(0, Math.floor(pane.scrollTop / 340) - 1));
+      return [7001 + start, 7002 + start].map((id) => ({
+        parentElement: pane,
+        innerText: `酒店 ${id}`,
+        outerHTML: `<a href="/hotels/${id}.html">酒店 ${id}</a>`,
+        getClientRects: () => [{}],
+        getAttribute: (key) => (key === 'href' ? `/hotels/${id}.html` : null)
+      }));
+    }
+  };
   const listeners = [];
   const cdpUtilsPath = installMock('../src/scraper/cdp-utils', {
     connectToDebugger: async () => ({
@@ -1381,14 +1498,12 @@ test('captureListHtmlPagesWithEdge keeps scrolling while unique list candidates 
       },
       async close() {}
     }),
-    evaluateInSession: async () => {
+    evaluateInSession: async (_connection, _sessionId, expression) => {
       evaluateCalls += 1;
-      return JSON.stringify({
-        scrollHeight: 1200,
-        candidateCount: 12,
-        scrollContainerCount: 1,
-        scrollActions: evaluateCalls,
-        html: buildListHtml([{ id: `700${evaluateCalls}`, name: `Edge 第 ${evaluateCalls} 家` }])
+      return require('node:vm').runInNewContext(expression, {
+        document,
+        window: { innerHeight: 900, getComputedStyle: () => ({ overflowY: 'auto' }) },
+        setTimeout: (callback) => callback()
       });
     },
     launchManagedEdgeSession: async () => ({
@@ -1411,32 +1526,35 @@ test('captureListHtmlPagesWithEdge keeps scrolling while unique list candidates 
 
   try {
     const { captureListHtmlPagesWithEdge } = require('../src/scraper/list-page-collector');
-    const seen = new Set();
-    const result = await captureListHtmlPagesWithEdge(
-      ['https://hotels.ctrip.com/hotels/list?city=2'],
-      {},
-      {
-        maxScrollRounds: 10,
-        stableRoundLimit: 1,
-        initialSettleMs: 0,
-        onPage: (page) => {
-          const match = String(page.html).match(/data-offline-hotelId="(\d+)"/);
-          if (match) {
-            seen.add(match[1]);
+    const url = 'https://hotels.ctrip.com/hotels/list?city=2';
+    for (const target of [2, 4]) {
+      const seen = new Set();
+      evaluateCalls = 0;
+      pane.scrollTop = 0;
+      const result = await captureListHtmlPagesWithEdge(
+        [url],
+        {},
+        {
+          maxScrollRounds: 10,
+          stableRoundLimit: 1,
+          initialSettleMs: 0,
+          onPage(page) {
+            for (const item of parseListPageCandidatesFromHtml(page.html, url))
+              seen.add(item.hotelId);
+            return { continue: seen.size < target, uniqueCandidateCount: seen.size };
           }
-          return {
-            continue: seen.size < 3,
-            uniqueCandidateCount: seen.size
-          };
         }
-      }
-    );
-
-    assert.equal(result.error, '');
-    assert.equal(result.pages.length, 3);
-    assert.equal(evaluateCalls, 3);
-    assert.deepEqual([...seen], ['7001', '7002', '7003']);
-    assert.equal(result.pages[0].scrollContainerCount, 1);
+      );
+      assert.equal(result.error, '');
+      assert.equal(root.scrollTop, 0);
+      assert.equal(pane.scrollTop, target === 2 ? 0 : 1020);
+      assert.equal(evaluateCalls, target === 2 ? 1 : 4);
+      assert.deepEqual(
+        result.pages.map((page) => page.scrollActions),
+        target === 2 ? [0] : [0, 1, 1, 1]
+      );
+      assert.deepEqual([...seen], ['7001', '7002', '7003', '7004'].slice(0, target));
+    }
   } finally {
     clearModules([...collectorModulePaths, cdpUtilsPath, processUtilsPath]);
   }
@@ -1488,7 +1606,7 @@ test('captureListHtmlPagesWithEdge stops after stable empty list snapshots', asy
         scrollHeight: 1200,
         candidateCount: 0,
         scrollContainerCount: 0,
-        scrollActions: evaluateCalls,
+        scrollActions: 0,
         html: ''
       });
     },
@@ -1586,7 +1704,7 @@ test('captureListHtmlPagesWithEdge uses lighter defaults for small target counts
         scrollHeight: 1200,
         candidateCount: 12,
         scrollContainerCount: 1,
-        scrollActions: scrollEvaluateCalls,
+        scrollActions: 0,
         html: buildListHtml([{ id: '7101', name: '稳定候选酒店' }])
       });
     },

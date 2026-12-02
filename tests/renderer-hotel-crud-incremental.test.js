@@ -201,6 +201,37 @@ function flushMicrotasks() {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
+test('saveHotel persistence error preserves form input and permits retry', async () => {
+  const { saveHotel } = await loadCrudModule();
+  initTestState([]);
+  setFormField('hotelName', '待保存宾馆');
+  setFormField('notes', '不要丢失输入');
+  let attempts = 0;
+  window.electronAPI = {
+    addHotel: async (hotel) => {
+      attempts++;
+      return attempts === 1
+        ? { success: false, error: 'ENOSPC: 磁盘空间不足' }
+        : { ...hotel, id: 123 };
+    }
+  };
+  const originalError = console.error;
+  console.error = () => {};
+  try {
+    await saveHotel();
+    assert.equal(globalThis.__testState.hotels.length, 0);
+    assert.equal(globalThis.__formFields.hotelName.value, '待保存宾馆');
+    assert.equal(globalThis.__formFields.notes.value, '不要丢失输入');
+    assert.equal(globalThis.__testState.pendingMutations.size, 0);
+    assert.ok(globalThis.__notifications.some((n) => n.type === 'error' && /ENOSPC/.test(n.msg)));
+    await saveHotel();
+    assert.equal(attempts, 2);
+    assert.equal(globalThis.__testState.hotels[0].id, 123);
+  } finally {
+    console.error = originalError;
+  }
+});
+
 /* ---- loadHotels ---- */
 
 test('loadHotels reuses unchanged revision without console debug by default', async () => {
@@ -383,6 +414,36 @@ test('saveHotel update success does not call getAllHotels', async () => {
   assert.equal(getAllCallCount, 0, 'getAllHotels should not be called on success');
   assert.equal(globalThis.__testState.hotels.length, 1);
   assert.equal(globalThis.__testState.hotels[0].name, '新名');
+});
+
+test('editing an unverified quote retains its evidence until a nightly rate is entered', async () => {
+  const { editHotel, saveHotel, calculateTotalPrice } = await loadCrudModule();
+  const { normalizeHotelPayload } = require('../src/main/domain/hotel-normalizer');
+  const quote = { basis: 'display_unknown', current: 380 };
+  let saved = normalizeHotelPayload({ id: 7, name: '测试酒店', days: 2, price_details: quote });
+  initTestState([saved]);
+  for (const id of ['hotelId', 'hotelName', 'days', 'dailyPrice', 'totalPrice', 'notes']) {
+    setFormField(id, '');
+  }
+  window.electronAPI = {
+    updateHotel: async (payload) => (saved = normalizeHotelPayload(payload, saved))
+  };
+
+  editHotel(7);
+  setFormField('notes', '只修改备注');
+  await saveHotel();
+  assert.equal(saved.notes, '只修改备注');
+  assert.equal(saved.daily_price, null);
+  assert.deepEqual(saved.price_details, quote);
+
+  editHotel(7);
+  setFormField('dailyPrice', '290');
+  calculateTotalPrice();
+  await saveHotel();
+  assert.equal(saved.daily_price, 290);
+  assert.equal(saved.total_price, 580);
+  assert.equal(saved.price_details, null);
+  assert.equal(globalThis.__testState.hotels[0]._derived.dailyPriceNumber, 290);
 });
 
 test('saveHotel { success:false } does not pollute state.hotels', async () => {

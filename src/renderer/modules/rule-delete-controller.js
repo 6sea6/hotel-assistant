@@ -143,6 +143,7 @@ function hasRuleThreshold(value) {
  * @returns {number|null}
  */
 function getDailyPerPersonPrice(hotel) {
+  if (hotel.price_details?.basis === 'display_unknown') return null;
   const dailyPrice = Number(hotel.daily_price);
   if (!Number.isFinite(dailyPrice) || dailyPrice <= 0) {
     return null;

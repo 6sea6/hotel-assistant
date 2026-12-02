@@ -76,3 +76,19 @@ test('managed 360 browser headless sessions start minimized and offscreen as a f
   assert.ok(browser360Args.includes('--window-size=1280,900'));
   assert.ok(browser360Args.includes('--window-position=-32000,-32000'));
 });
+
+test('browser evaluation exceptions propagate to the scheduler', async () => {
+  const { evaluateInSession } = require('../src/scraper/cdp-utils');
+  const connection = {
+    send: async () => ({
+      exceptionDetails: {
+        text: 'Uncaught',
+        exception: { description: 'Error: Room settle timeout: loading' }
+      }
+    })
+  };
+  await assert.rejects(evaluateInSession(connection, 'session', 'throw new Error()'), {
+    code: 'CDP_EVALUATION_FAILED',
+    message: 'Error: Room settle timeout: loading'
+  });
+});

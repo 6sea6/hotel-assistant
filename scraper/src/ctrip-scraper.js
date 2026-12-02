@@ -407,14 +407,8 @@ async function runHtmlCapture({ desktopUrl, mobileUrl, template, options, perf }
       }));
 
       const nextMergedRoomBlocks = [];
-      const seen = new Set();
       for (const source of nextParsedSources) {
         for (const room of source.roomBlocks) {
-          const key = `${room.title}-${room.occupancy || ''}-${room.price || ''}-${room.price_locked ? 'locked' : 'open'}`;
-          if (seen.has(key)) {
-            continue;
-          }
-          seen.add(key);
           nextMergedRoomBlocks.push({
             ...room,
             source: source.source
@@ -977,10 +971,15 @@ async function scrapeCtripHotel(url, template, options = {}) {
     warnings
   });
   Object.assign(qualityFields, {
+    review_required: normalizedRoomBlocks.some(
+      (room) => room.dom_verification?.status === 'conflict'
+    ),
     capture_complete: Boolean(
-      fallbackCapture?.captureComplete ||
-      (fallbackCapture?.bookingUnavailable && !fallbackCapture?.spiderErrorCodes?.includes(203)) ||
-      options.htmlPath
+      (fallbackCapture?.captureComplete ||
+        (fallbackCapture?.bookingUnavailable &&
+          !fallbackCapture?.spiderErrorCodes?.includes(203)) ||
+        options.htmlPath) &&
+      !normalizedRoomBlocks.some((room) => room.dom_verification?.status === 'conflict')
     ),
     collected_at: new Date().toISOString(),
     mobile_html_enabled: options.includeMobileHtml === true,

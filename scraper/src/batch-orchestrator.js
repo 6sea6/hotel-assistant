@@ -343,7 +343,9 @@ class BatchOrchestrator {
       const checkpoint = this.context.checkpoint;
       checkpoint?.pause(this.context.expandedInputs);
       const completed = [...(checkpoint?.completed.values() || [])];
-      const items = completed.map((entry) => entry.result);
+      const items = completed.map(({ result }) =>
+        result.writeCommitted ? { ...result, resumedFromCheckpoint: true } : result
+      );
       const result = {
         success: false,
         status: 'paused',

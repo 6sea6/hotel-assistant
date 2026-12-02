@@ -13,6 +13,9 @@ const {
 } = require('../repositories/hotel-repository');
 
 const AI_CONFIG_SETTING_KEY = 'ai_provider_config';
+const path = require('path');
+const { withStoreTransaction, isStoreTransactionActive } =
+  require('../shared-compare-app').requireSharedCompareAppModule('store-transaction.js');
 
 function compactRefreshResult(result = {}) {
   return {
@@ -22,6 +25,8 @@ function compactRefreshResult(result = {}) {
     resumeTaskId: result.resumeTaskId || '',
     performance: result.performance || null,
     totalHotelCount: result.totalHotelCount ?? 0,
+    resumedHotelCount: result.resumedHotelCount ?? 0,
+    message: result.message || '',
     updatedHotelCount: result.updatedHotelCount ?? 0,
     updatedRoomTypeCount: result.updatedRoomTypeCount ?? 0,
     deletedRoomTypeCount: result.deletedRoomTypeCount ?? 0,
@@ -57,6 +62,9 @@ function compactTaskResult(result = {}) {
     hotelName: result.hotelName || '',
     eligibleCount: result.eligibleCount ?? 0,
     totalPrice,
+    dailyPrice: result.dailyPrice ?? firstRoom.dailyPrice ?? firstHotel.daily_price ?? null,
+    displayPrice:
+      result.displayPrice ?? firstRoom.displayPrice ?? firstHotel.price_details?.current ?? null,
     outputPath: result.outputPath || '',
     inputMode: result.inputMode || '',
     batchMode: Boolean(result.batchMode),
@@ -219,6 +227,9 @@ function createAiService({ dataService, windowService, hotelTaskRunner = null })
   }
 
   function emitTaskEvent(event) {
+    if (isStoreTransactionActive() && event.type === 'apply:done') {
+      event = { ...event, message: '已暂存复核结果，任务结束后统一保存' };
+    }
     const payload = {
       ...event,
       taskId: event.taskId || (state.currentTask && state.currentTask.id) || '',
@@ -253,12 +264,12 @@ function createAiService({ dataService, windowService, hotelTaskRunner = null })
       startedAt: task.startedAt,
       finishedAt: task.finishedAt || '',
       events: task.events.slice(-80),
-      result: task.result ? compactTaskResult(task.result) : null,
+      result: task.result,
       error: task.error || ''
     };
   }
 
-  async function runTask(taskFn) {
+  async function runTask(taskFn, compactResult = compactTaskResult) {
     if (state.currentTask && state.currentTask.status === 'running') {
       throw new Error('已有 AI 采集任务正在运行，请等待完成后再开始新任务。');
     }
@@ -278,24 +289,44 @@ function createAiService({ dataService, windowService, hotelTaskRunner = null })
     emitTaskEvent({ type: 'task:start', message: '采集任务已开始', taskId: task.id });
 
     try {
-      const result = await taskFn({
-        taskId: task.id,
-        signal: controller.signal,
-        onTaskEvent: emitTaskEvent
-      });
+      const originalDataFolder = dataService.getDataFolderPath();
+      const result = await withStoreTransaction(
+        () =>
+          taskFn({
+            taskId: task.id,
+            signal: controller.signal,
+            onTaskEvent: emitTaskEvent
+          }),
+        {
+          signal: controller.signal,
+          beforeCommit: (filePath) => {
+            if (
+              dataService.getDataFolderPath() !== originalDataFolder ||
+              (getOptionalStore()?.path && path.resolve(getOptionalStore().path) !== filePath)
+            ) {
+              throw new Error('数据目录已变化，采集结果未写入，请在当前目录重新采集。');
+            }
+            flushStoreBeforeExternalWrite();
+          },
+          onCommitted: () => {
+            const store = getOptionalStore();
+            if (store) resetHotelRepositoryCache(store);
+          }
+        }
+      );
       task.status = result.status || (result.success === false ? 'failed' : 'completed');
-      task.result = result;
+      task.result = compactResult(result);
       task.finishedAt = new Date().toISOString();
       emitTaskEvent({
         type: task.status === 'paused' ? 'task:paused' : 'task:done',
         message:
           task.status === 'paused'
-            ? result.error || '采集已暂停，已保留完成的结果'
+            ? result.error || result.message || '采集已暂停，已保留完成的结果'
             : result.writeSkipped
               ? result.writeSkipReason || '任务完成但未写入'
               : '采集任务完成',
         taskId: task.id,
-        details: compactTaskResult(result)
+        details: task.result
       });
       return result;
     } catch (error) {
@@ -456,7 +487,7 @@ function createAiService({ dataService, windowService, hotelTaskRunner = null })
           onEvent: onTaskEvent
         }
       );
-    });
+    }, compactRefreshResult);
     reloadStoreAfterExternalWrite(result);
     const compactResult = compactRefreshResult(result);
 

@@ -58,6 +58,8 @@ function getBundleManifest(bundleRoot) {
     ],
     expectations: {
       sharedResources: [
+        path.join('shared', 'compare-app', 'atomic-json.js'),
+        path.join('shared', 'compare-app', 'store-transaction.js'),
         path.join('shared', 'compare-app', 'constants.js'),
         path.join('shared', 'compare-app', 'ctrip-url-filters.js'),
         path.join('shared', 'compare-app', 'data-folder.js'),

@@ -33,6 +33,7 @@ test('result price filter keeps exact-boundary and unknown prices', () => {
   const hotels = [
     { daily_price: 300, room_count: 2 },
     { daily_price: null, room_count: 2 },
+    { daily_price: 900, room_count: 2, price_details: { basis: 'display_unknown', current: 900 } },
     { daily_price: 300, room_count: null }
   ];
 
@@ -42,6 +43,7 @@ test('result price filter keeps exact-boundary and unknown prices', () => {
   assert.equal(result.removed.length, 0);
   assert.equal(getPerPersonDailyPrice(hotels[0]), 150);
   assert.equal(getPerPersonDailyPrice(hotels[1]), null);
+  assert.equal(getPerPersonDailyPrice(hotels[2]), null);
 });
 
 test('result price filter stays inactive without a positive numeric maximum', () => {

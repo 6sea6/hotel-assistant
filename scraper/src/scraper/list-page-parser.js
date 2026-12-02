@@ -3,7 +3,13 @@ const {
   parseHotelListCandidatesFromHtml
 } = require('./hotel-list-parser');
 const { normalizeText, toNumber } = require('../utils');
-const { parseHotelIdFromUrl } = require('../ctrip-url');
+const {
+  buildDesktopUrl,
+  DETAIL_ROOM_COUNT_FIELDS,
+  DETAIL_CURRENCY_FIELDS,
+  extractStayDates,
+  parseHotelIdFromUrl
+} = require('../ctrip-url');
 
 const DEFAULT_DESIRED_HOTEL_COUNT = 10;
 const DEFAULT_MAX_CANDIDATES_PER_PAGE = 80;
@@ -94,6 +100,7 @@ function normalizeListPageCandidate(candidate = {}, index = 0, options = {}) {
     hotelName,
     ctripScore,
     detailUrl,
+    detailUrlFromId: candidate.detailUrlFromId === true,
     badges,
     hotelType,
     visibleTags,
@@ -113,48 +120,52 @@ function parseListPageCandidatesFromHtml(html, baseUrl, options = {}) {
     template: options.template || {}
   });
   const cappedCandidates = rawCandidates.slice(0, filters.maxCandidatesPerPage);
-
-  return cappedCandidates.map((candidate, index) =>
-    normalizeListPageCandidate(candidate, index, {
+  const listStay = extractStayDates(baseUrl);
+  let listParams;
+  try {
+    listParams = new URL(baseUrl).searchParams;
+  } catch {
+    listParams = new URLSearchParams();
+  }
+  return cappedCandidates.map((candidate, index) => {
+    // The list can carry the stay even when its hotel cards contain bare links.
+    const detail = new URL(candidate.url);
+    for (const fields of [DETAIL_ROOM_COUNT_FIELDS, DETAIL_CURRENCY_FIELDS]) {
+      if (fields.some((field) => detail.searchParams.has(field))) continue;
+      for (const field of fields) {
+        for (const value of listParams.getAll(field)) detail.searchParams.append(field, value);
+      }
+    }
+    const detailStay = extractStayDates(candidate.url);
+    const inherited = Object.fromEntries(
+      Object.entries(listStay).filter(([key, value]) => value && !detailStay[key])
+    );
+    candidate.url = buildDesktopUrl(detail.toString(), inherited);
+    return normalizeListPageCandidate(candidate, index, {
       sourceOrderOffset: options.sourceOrderOffset || 0
-    })
-  );
+    });
+  });
 }
 
 function mergeListPageCandidates(candidates = []) {
   const normalized = candidates.map((candidate, index) =>
     normalizeListPageCandidate(candidate, index)
   );
-  const legacyMerged = mergeHotelListCandidates(normalized);
-  const byKey = new Map();
-
-  for (const candidate of normalized) {
-    const key = candidate.hotelId || candidate.detailUrl;
-    if (!key || byKey.has(key)) {
-      continue;
-    }
-    byKey.set(key, candidate);
-  }
-
-  for (const candidate of legacyMerged) {
-    const key = candidate.hotelId || candidate.url;
-    if (!key || byKey.has(key)) {
-      continue;
-    }
-    byKey.set(key, normalizeListPageCandidate(candidate));
-  }
-
-  return [...byKey.values()].sort((left, right) => left.sourceOrder - right.sourceOrder);
+  return mergeHotelListCandidates(normalized)
+    .map((candidate, index) => normalizeListPageCandidate(candidate, index))
+    .sort((left, right) => left.sourceOrder - right.sourceOrder);
 }
 
-function filterListPageCandidates(candidates = [], rawFilters = {}) {
+function filterListPageCandidates(candidates = [], rawFilters = {}, excludedDetailUrls) {
   const filters = normalizeListPageFilterOptions(rawFilters);
   const mergedCandidates = mergeListPageCandidates(candidates);
   const selected = [];
   const rejected = [];
 
   for (const candidate of mergedCandidates) {
-    if (selected.length < filters.desiredHotelCount) {
+    if (excludedDetailUrls?.has(candidate.detailUrl)) {
+      rejected.push({ ...candidate, rejectReason: 'detail_already_requested' });
+    } else if (selected.length < filters.desiredHotelCount) {
       selected.push(candidate);
     } else {
       rejected.push({

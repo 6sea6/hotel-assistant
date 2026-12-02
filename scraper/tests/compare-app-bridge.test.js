@@ -10,6 +10,49 @@ function createTempRoot() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'hotel-compare-bridge-'));
 }
 
+test(
+  'store keeps distinct rate plans under one room and persists unverified total semantics',
+  withBridge(async ({ bridge }) => {
+    const records = [276, 319].map((price, index) => ({
+      name: '离线样本酒店',
+      room_type: '家庭房',
+      original_room_type: '云居家庭房',
+      room_count: 3,
+      website: 'https://example.invalid/hotel',
+      check_in_date: '2026-10-07',
+      check_out_date: '2026-10-09',
+      total_price: null,
+      daily_price: price,
+      sale_plan: {
+        physicalRoomId: '10',
+        saleRoomId: String(index + 1),
+        breakfast: index ? '2份早餐' : '无早餐'
+      },
+      match_details: { status: 'full', partition: 'roomList' },
+      price_details: {
+        basis: 'nightly_average',
+        estimated_total: price * 2,
+        settlement_verified: false
+      },
+      query_context: { nights: 2, adults: 3 }
+    }));
+    bridge.appendHotelsToStore(records);
+    const rooms = bridge.loadCompareAppStore().hotels[0].rooms;
+    assert.equal(rooms.length, 2);
+    assert.deepEqual(
+      rooms.map((room) => room.daily_price),
+      [276, 319]
+    );
+    const { normalizeHotelPayload } = require('../../src/main/domain/hotel-normalizer');
+    assert.deepEqual(
+      rooms.map((room) => normalizeHotelPayload(room).sale_plan.breakfast),
+      ['无早餐', '2份早餐']
+    );
+    assert.ok(rooms.every((room) => normalizeHotelPayload(room).total_price === null));
+    assert.equal(normalizeHotelPayload(rooms[0]).price_details.estimated_total, 552);
+  })
+);
+
 function withBridge(testFn) {
   return async (t) => {
     const originalAppData = process.env.APPDATA;

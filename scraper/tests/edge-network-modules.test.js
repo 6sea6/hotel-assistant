@@ -181,7 +181,7 @@ test('DOM extract script builders return room-oriented JavaScript strings', () =
   assert.equal(typeof fullExpression, 'string');
   assert.equal(typeof lightweightExpression, 'string');
   assert.match(fullExpression, /大床房/);
-  assert.match(fullExpression, /更多房型/);
+  assert.doesNotMatch(fullExpression, /\.click\(|MouseEvent|Escape/);
   assert.match(lightweightExpression, /大床房/);
   assert.match(lightweightExpression, /JSON\.stringify/);
 });

@@ -66,7 +66,10 @@ export function buildHotelDerivedFields(hotel) {
   return {
     nameKey,
     totalPriceNumber: parsePositiveNumber(hotel.total_price),
-    dailyPriceNumber: parsePositiveNumber(hotel.daily_price),
+    dailyPriceNumber:
+      hotel.price_details?.basis === 'display_unknown'
+        ? null
+        : parsePositiveNumber(hotel.daily_price),
     scoreNumber: parsePositiveNumber(hotel.ctrip_score),
     diamondLevelNumber: parsePositiveNumber(hotel.ctrip_diamond_level),
     distanceNumber: extractDistanceNumber(hotel.distance),

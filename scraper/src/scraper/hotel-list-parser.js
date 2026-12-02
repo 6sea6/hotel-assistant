@@ -86,7 +86,11 @@ function isUsefulAccommodationText(value) {
   if (EXACT_ACCOMMODATION_TYPE_PATTERN.test(text)) {
     return true;
   }
-  if (/酒店公寓|青年旅舍|青年旅社|青年旅馆|青旅|民宿|客栈|公寓|旅舍|旅社|农家乐|度假村|别墅/i.test(text)) {
+  if (
+    /酒店公寓|青年旅舍|青年旅社|青年旅馆|青旅|民宿|客栈|公寓|旅舍|旅社|农家乐|度假村|别墅/i.test(
+      text
+    )
+  ) {
     return true;
   }
   return ACCOMMODATION_KEYWORD_PATTERN.test(text) && text.length <= 12;
@@ -108,9 +112,7 @@ function collectTextValues(value, output = [], depth = 0, maxDepth = 2) {
     return output;
   }
   for (const [key, child] of Object.entries(value)) {
-    if (
-      /tag|label|badge|mark|type|category|theme|star|level|title|name|text|desc/i.test(key)
-    ) {
+    if (/tag|label|badge|mark|type|category|theme|star|level|title|name|text|desc/i.test(key)) {
       collectTextValues(child, output, depth + 1, maxDepth);
     }
   }
@@ -340,8 +342,7 @@ function extractCandidateFromObject(object, baseUrl, template = {}) {
 
   const candidateObject =
     object.hotelInfo && typeof object.hotelInfo === 'object' ? object.hotelInfo : object;
-  const rawUrl =
-    readDetailUrlFromObject(candidateObject, 2) || readDetailUrlFromObject(object, 0);
+  const rawUrl = readDetailUrlFromObject(candidateObject, 2) || readDetailUrlFromObject(object, 0);
   const directSelfHotelId =
     parseHotelIdFromUrl(rawUrl) ||
     readHotelIdFromObject(candidateObject, 0) ||
@@ -399,6 +400,7 @@ function extractCandidateFromObject(object, baseUrl, template = {}) {
   return {
     hotelId: parseHotelIdFromUrl(detailUrl),
     url: detailUrl,
+    detailUrlFromId: !rawUrl,
     name: normalizeText(name),
     score,
     accommodationType: normalizeText(accommodationType),
@@ -562,7 +564,13 @@ function extractStructuredCardCandidates(html, baseUrl, template = {}) {
   $(selector).each((_, element) => {
     const $element = $(element);
     const hotelId = readAttributeHotelId($element);
-    const detailUrl = normalizeDetailUrl('', baseUrl, hotelId, template);
+    const href = $element
+      .closest('a[href]')
+      .add($element.find('a[href]'))
+      .map((_, link) => $(link).attr('href'))
+      .get()
+      .find((link) => parseHotelIdFromUrl(link) === hotelId);
+    const detailUrl = normalizeDetailUrl(href, baseUrl, hotelId, template);
     if (!detailUrl) {
       return;
     }
@@ -584,6 +592,7 @@ function extractStructuredCardCandidates(html, baseUrl, template = {}) {
     candidates.push({
       hotelId: parseHotelIdFromUrl(detailUrl),
       url: detailUrl,
+      detailUrlFromId: !href,
       name: normalizeText(name),
       score: parseScoreFromStructuredCard($, element),
       accommodationType: normalizeText(accommodationType),
@@ -666,13 +675,22 @@ function extractRegexUrlCandidates(html, baseUrl, template = {}) {
 
 function mergeHotelListCandidates(candidates = []) {
   const byKey = new Map();
+  // A bare ID from one representation of this list can describe a linked card
+  // in another. Keep the card's real query and keep distinct linked stays.
+  const firstLinkedUrl = new Map();
+  for (const candidate of candidates) {
+    if (!candidate?.url || candidate.detailUrlFromId) continue;
+    const id = candidate.hotelId || parseHotelIdFromUrl(candidate.url);
+    if (id && !firstLinkedUrl.has(id)) firstLinkedUrl.set(id, candidate.url);
+  }
 
   for (const candidate of candidates) {
     if (!candidate || !candidate.url) {
       continue;
     }
     const hotelId = parseHotelIdFromUrl(candidate.url) || candidate.hotelId || '';
-    const key = hotelId || normalizeText(candidate.url);
+    const linkedUrl = candidate.detailUrlFromId && firstLinkedUrl.get(hotelId);
+    const key = linkedUrl || candidate.url;
     if (!key) {
       continue;
     }
@@ -681,7 +699,9 @@ function mergeHotelListCandidates(candidates = []) {
     if (!existing) {
       byKey.set(key, {
         hotelId,
-        url: candidate.url,
+        url: key,
+        detailUrlFromId: Boolean(candidate.detailUrlFromId && !linkedUrl),
+        sourceOrder: candidate.sourceOrder,
         name: normalizeText(candidate.name),
         score: normalizeScore(candidate.score),
         accommodationType: normalizeText(candidate.accommodationType),

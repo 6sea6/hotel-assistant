@@ -1,4 +1,4 @@
-const { mergeRoomCandidates } = require('../room-logic');
+const { mergeRoomCandidates, selectMatchingRooms } = require('../room-logic');
 const {
   findRoomBlocksFromStructuredText,
   findRoomBlocksFromHtml,
@@ -7,6 +7,7 @@ const {
 const { evaluateInSession } = require('../cdp-utils');
 const {
   buildEdgeDomExtractExpression,
+  buildSalePlanVerificationExpression,
   buildLightweightEdgeDomExtractExpression
 } = require('./dom-extract-browser-script');
 const { detectBookingUnavailableFromTexts } = require('../availability-detection');
@@ -16,6 +17,97 @@ const { isAbortLikeError } = require('./edge-retry-policy');
 const EDGE_DOM_EXTRACT_TIMEOUT_MS = 6000;
 const EDGE_DOM_EXTRACT_FAST_TIMEOUT_MS = 1800;
 const EDGE_DOM_EXTRACT_API_COMPLETE_TIMEOUT_MS = 900;
+
+function verifySalePlanRows(candidates, payload) {
+  const rows = Array.isArray(payload?.saleRows) ? payload.saleRows : [];
+  let checked = 0;
+  for (const room of candidates) {
+    const plan = room.sale_plan || {};
+    // No offline evidence establishes a compound-key/token-to-id mapping.
+    // Numeric literal keys alone can be compared; never split or persist tokens.
+    const matches = rows.filter(
+      (row) =>
+        /^\d+$/.test(String(row.saleRoomKey)) && String(plan.saleRoomId) === String(row.saleRoomKey)
+    );
+    if (matches.length !== 1) {
+      room.dom_verification = {
+        status: 'unverified',
+        reason: matches.length
+          ? 'ambiguous_plan_key'
+          : payload?.unsupportedKeyCount ||
+              rows.some((row) => !/^\d+$/.test(String(row.saleRoomKey)))
+            ? 'unsupported_key_mapping'
+            : 'visible_plan_not_found'
+      };
+      continue;
+    }
+    const row = matches[0];
+    const conflicts = [];
+    if (row.current != null && Number(room.price) !== Number(row.current))
+      conflicts.push('current_price');
+    if (
+      row.original != null &&
+      room.price_details?.original != null &&
+      Number(row.original) !== Number(room.price_details.original)
+    )
+      conflicts.push('original_price');
+    if (
+      row.occupancy != null &&
+      room.occupancy != null &&
+      Number(row.occupancy) !== Number(room.occupancy)
+    )
+      conflicts.push('occupancy');
+    if (row.adultIcons && row.occupancy && row.adultIcons !== row.occupancy)
+      conflicts.push('occupancy_icon_text');
+    for (const key of ['breakfast', 'payment']) {
+      if (plan[key] && row[key] && plan[key] !== row[key]) conflicts.push(key);
+    }
+    if (
+      room.match_details?.status !== 'unknown' &&
+      row.matchStatus !== 'unknown' &&
+      room.match_details?.status &&
+      room.match_details.status !== row.matchStatus
+    )
+      conflicts.push('match_partition');
+    if (room.cancelPolicy && row.cancellation && room.cancelPolicy !== row.cancellation)
+      conflicts.push('cancellation');
+    if (row.matchStatus === 'partial' || row.matchStatus === 'full') {
+      room.match_details = {
+        ...(room.match_details || {}),
+        api_status: room.match_details?.api_status || room.match_details?.status || 'unknown',
+        status: row.matchStatus,
+        source: 'dom_visible_partition',
+        visible_status: row.matchStatus,
+        reason:
+          row.matchStatus === 'partial'
+            ? '可见主房型列表标记为部分匹配。'
+            : room.match_details?.reason || ''
+      };
+    }
+    room.dom_verification = {
+      status: conflicts.length ? 'conflict' : row.current != null ? 'corroborated' : 'unverified',
+      conflicts,
+      source: 'visible_main_room_sale_row',
+      evidence: row
+    };
+    checked += 1;
+    if (!conflicts.length && row.current != null && room.price_details) {
+      room.price_details = {
+        ...room.price_details,
+        basis: row.basis === 'nightly_average' ? row.basis : room.price_details.basis,
+        original: row.original ?? room.price_details.original,
+        original_source:
+          row.original != null ? 'dom_original_price' : room.price_details.original_source,
+        conditions: [
+          ...new Set([...(room.price_details.conditions || []), ...(row.conditions || [])])
+        ],
+        current_dom_source: 'dom_current_price'
+      };
+    }
+    // Local corroboration never changes API inventory completeness.
+  }
+  return checked;
+}
 
 function collectRoomCandidatesFromDomPayload(payload) {
   if (!payload || typeof payload !== 'object') {
@@ -100,11 +192,7 @@ function getEdgeDomExtractTimeoutMs(roomBlocks, options = {}) {
   const hasPricedRoom =
     Array.isArray(roomBlocks) &&
     roomBlocks.some(
-      (room) =>
-        room &&
-        room.price !== null &&
-        room.price !== undefined &&
-        !room.price_locked
+      (room) => room && room.price !== null && room.price !== undefined && !room.price_locked
     );
   return hasPricedRoom ? EDGE_DOM_EXTRACT_FAST_TIMEOUT_MS : EDGE_DOM_EXTRACT_TIMEOUT_MS;
 }
@@ -125,6 +213,8 @@ async function extractEdgeDomRoomCandidates({
   roomBlocks,
   perf,
   signal,
+  template = null,
+  matchingOptions = {},
   apiCaptureComplete = false,
   enableDomSupplement = false,
   enableAvailabilityScan = false
@@ -149,6 +239,69 @@ async function extractEdgeDomRoomCandidates({
     dom_extract_timeout_ms: timeoutMs,
     room_candidates_before: beforeDomCount
   });
+
+  const upcomingRooms = template
+    ? selectMatchingRooms(candidateList, template, matchingOptions)
+    : candidateList;
+  const verificationCandidates = upcomingRooms.filter(
+    (room) =>
+      room.sale_plan?.saleRoomId &&
+      room.price != null &&
+      !room.price_locked &&
+      (room.price_details?.basis === 'display_unknown' ||
+        room.match_details?.status === 'unknown' ||
+        !room.price_details?.conditions?.length)
+  );
+  if (verificationCandidates.length) {
+    const keys = [
+      ...new Set(
+        verificationCandidates
+          .slice(0, 6)
+          .map((room) => String(room.sale_plan.saleRoomId))
+          .filter((key) => /^\d+$/.test(key))
+      )
+    ];
+    try {
+      const raw = await evaluateInSession(
+        connection,
+        sessionId,
+        buildSalePlanVerificationExpression(keys),
+        { timeoutMs: 900, signal }
+      );
+      const payload = typeof raw === 'string' ? safeJsonParse(raw) : raw;
+      const checked = verifySalePlanRows(verificationCandidates, payload);
+      domPhase.end('success', {
+        dom_verified_plan_count: checked,
+        dom_extract_api_complete: Boolean(apiCaptureComplete),
+        room_candidates_before: beforeDomCount,
+        room_candidates_after: beforeDomCount
+      });
+      return {
+        roomCandidatesCount: 0,
+        roomCandidatesBefore: beforeDomCount,
+        roomCandidatesAfter: beforeDomCount,
+        verifiedPlanCount: checked,
+        timeoutMs: 900,
+        timedOut: false
+      };
+    } catch (error) {
+      if (isAbortLikeError(error)) throw error;
+      for (const room of verificationCandidates)
+        room.dom_verification = {
+          status: 'unverified',
+          reason: 'dom_read_failed'
+        };
+      domPhase.error(error, { dom_extract_mode: 'sale_plan_read_only' });
+      return {
+        roomCandidatesCount: 0,
+        roomCandidatesBefore: beforeDomCount,
+        roomCandidatesAfter: beforeDomCount,
+        timeoutMs: 900,
+        timedOut: isEdgeDomExtractTimeoutError(error),
+        error: String(error.message || error)
+      };
+    }
+  }
 
   if (!apiCaptureComplete && !enableAvailabilityScan) {
     domPhase.end('skipped', {
@@ -209,7 +362,9 @@ async function extractEdgeDomRoomCandidates({
         timeoutMs: EDGE_DOM_EXTRACT_FAST_TIMEOUT_MS,
         timedOut: false,
         skipped: true,
-        skipReason: unavailable.detected ? 'booking_unavailable_detected' : 'api_capture_incomplete',
+        skipReason: unavailable.detected
+          ? 'booking_unavailable_detected'
+          : 'api_capture_incomplete',
         bookingUnavailable: Boolean(unavailable.detected),
         bookingUnavailableReason: unavailable.reason || ''
       };
@@ -335,6 +490,7 @@ async function extractEdgeDomRoomCandidates({
 }
 
 module.exports = {
+  verifySalePlanRows,
   collectRoomCandidatesFromDomPayload,
   createNoopPerf,
   detectBookingUnavailableFromDomPayload,

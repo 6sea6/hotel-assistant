@@ -246,7 +246,9 @@ export function buildTaskResult(task = {}) {
     const wroteResult = hasWriteResult(collectResult.writeResult);
 
     let refreshResultText = '';
-    if (totalHotelCount === 0) {
+    if (collectResult.status === 'paused' || Number(collectResult.resumedHotelCount) > 0) {
+      refreshResultText = String(collectResult.message || collectResult.error || '任务已暂停。');
+    } else if (totalHotelCount === 0) {
       refreshResultText = '当前没有找到带携程链接的宾馆，未执行更新。';
     } else if (updatedHotelCount === 0 && skippedHotelCount > 0) {
       refreshResultText = `本次没有成功更新的宾馆，已跳过 ${skippedHotelCount} 家。请检查携程登录态或稍后重试。`;
@@ -286,7 +288,15 @@ export function buildTaskResult(task = {}) {
     firstHotel.total_price ??
     null;
   const dailyPrice =
-    firstRoom.dailyPrice ?? firstRoom.daily_price ?? firstHotel.daily_price ?? null;
+    firstHotel.price_details?.basis === 'display_unknown' ||
+    firstRoom.priceBasis === 'display_unknown'
+      ? null
+      : (firstRoom.dailyPrice ?? firstRoom.daily_price ?? firstHotel.daily_price ?? null);
+  const displayPrice =
+    collectResult.displayPrice ??
+    firstRoom.displayPrice ??
+    firstHotel.price_details?.current ??
+    null;
   const reasons = [collectResult.writeSkipReason, collectResult.error].filter(Boolean);
   const wroteResult = hasWriteResult(collectResult.writeResult);
   const batchSummary = collectResult.batchStats || collectResult.batchSummary || null;
@@ -347,6 +357,9 @@ export function buildTaskResult(task = {}) {
     priceText:
       [
         formatCurrency(dailyPrice) ? `${formatCurrency(dailyPrice)} / 晚` : '',
+        !formatCurrency(dailyPrice) && formatCurrency(displayPrice)
+          ? `${formatCurrency(displayPrice)} 展示报价（口径待核对）`
+          : '',
         formatCurrency(totalPrice) ? `${formatCurrency(totalPrice)} 总价` : ''
       ]
         .filter(Boolean)

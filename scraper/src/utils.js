@@ -360,6 +360,8 @@ function compactCliResult(result) {
     hotelName: result.hotelName || '',
     eligibleCount: result.eligibleCount || 0,
     totalPrice: result.totalPrice ?? null,
+    dailyPrice: result.dailyPrice ?? null,
+    displayPrice: result.displayPrice ?? null,
     outputPath: result.outputPath || '',
     latestRunPath: result.latestRunPath || '',
     writeSkipped: Boolean(result.writeSkipped),
@@ -387,6 +389,8 @@ function compactCliResult(result) {
           hotelName: item.hotelName,
           eligibleCount: item.eligibleCount,
           totalPrice: item.totalPrice ?? null,
+          dailyPrice: item.dailyPrice ?? null,
+          displayPrice: item.displayPrice ?? null,
           outputPath: item.outputPath || '',
           error: item.error || ''
         }))

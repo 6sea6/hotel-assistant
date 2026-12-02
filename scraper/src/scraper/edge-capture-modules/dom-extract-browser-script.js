@@ -12,27 +12,6 @@ function createEdgeDomExtractBrowserHelpers() {
     const rect = element.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
   };
-  const clickElement = (element) => {
-    if (!element || !isVisible(element)) return false;
-    try {
-      element.click();
-    } catch (_e) {}
-    try {
-      const rect = element.getBoundingClientRect();
-      ['mousedown', 'mouseup', 'click'].forEach((eventType) => {
-        element.dispatchEvent(
-          new MouseEvent(eventType, {
-            bubbles: true,
-            cancelable: true,
-            view: window,
-            clientX: rect.left + rect.width / 2,
-            clientY: rect.top + rect.height / 2
-          })
-        );
-      });
-    } catch (_e) {}
-    return true;
-  };
   const readBodyText = () =>
     document.body && document.body.innerText ? document.body.innerText : '';
   const toNormalizedText = (text) =>
@@ -107,35 +86,6 @@ function createEdgeDomExtractBrowserHelpers() {
     if (!normalized || snapshots.includes(normalized)) return;
     snapshots.push(normalized);
   };
-  const clickRoomDetailTriggers = async (options = {}) => {
-    const triggerWaitMs = Number.isFinite(options.triggerWaitMs)
-      ? Math.max(0, Number(options.triggerWaitMs))
-      : 280;
-    const triggerTexts = ['展示额外', '更多房型', '房间详情', '房型详情'];
-    const triggerElements = Array.from(document.querySelectorAll('button, a, div, span'));
-    const clickedTriggers = new Set();
-    const snapshots = [];
-    for (const element of triggerElements) {
-      if (!isVisible(element)) continue;
-      const text = (element.innerText || element.textContent || '').replace(/\s+/g, ' ').trim();
-      if (!text || !triggerTexts.some((item) => text.includes(item))) continue;
-      const dedupeKey = text.slice(0, 40);
-      if (clickedTriggers.has(dedupeKey)) continue;
-      clickedTriggers.add(dedupeKey);
-      if (!clickElement(element)) continue;
-      if (triggerWaitMs > 0) {
-        await sleep(triggerWaitMs);
-      }
-      addUniqueSnapshot(snapshots, readBodyText());
-      try {
-        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-      } catch (_e) {}
-      if (triggerWaitMs > 0) {
-        await sleep(Math.min(120, triggerWaitMs));
-      }
-    }
-    return snapshots;
-  };
   const collectRoomNodeSnippets = (options = {}) => {
     const limit = Number(options.limit || 80);
     const texts = [];
@@ -154,14 +104,9 @@ function createEdgeDomExtractBrowserHelpers() {
     }
     return { texts, seen };
   };
-  const collectFullDomExtractPayload = async (options = {}) => {
+  const collectFullDomExtractPayload = async () => {
     const snapshots = [];
     addUniqueSnapshot(snapshots, readBodyText());
-    const triggerSnapshots = await clickRoomDetailTriggers(options);
-    for (const snapshot of triggerSnapshots) {
-      addUniqueSnapshot(snapshots, snapshot);
-    }
-
     const { texts, seen } = collectRoomNodeSnippets({ limit: 80 });
     const bodyText = readBodyText();
     for (const snippet of extractTitleWindows(bodyText, { limit: 40 })) {
@@ -204,12 +149,10 @@ function createEdgeDomExtractBrowserHelpers() {
   return {
     sleep,
     isVisible,
-    clickElement,
     readBodyText,
     toNormalizedText,
     extractRoomSection,
     extractTitleWindows,
-    clickRoomDetailTriggers,
     collectRoomNodeSnippets,
     collectFullDomExtractPayload,
     collectLightweightDomExtractPayload
@@ -292,12 +235,10 @@ function createEdgeDomExtractLightweightBrowserHelpers() {
 const EDGE_DOM_EXTRACT_HELPER_NAMES = [
   'sleep',
   'isVisible',
-  'clickElement',
   'readBodyText',
   'toNormalizedText',
   'extractRoomSection',
   'extractTitleWindows',
-  'clickRoomDetailTriggers',
   'collectRoomNodeSnippets',
   'collectFullDomExtractPayload',
   'collectLightweightDomExtractPayload'
@@ -352,3 +293,95 @@ module.exports = {
   createEdgeDomExtractBrowserHelpers,
   createEdgeDomExtractLightweightBrowserHelpers
 };
+
+function collectVisibleSalePlanRows(targetKeys = []) {
+  const visible = (element) => {
+    const rect = element.getBoundingClientRect();
+    const style = window.getComputedStyle(element);
+    return (
+      rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden'
+    );
+  };
+  const roots = Array.from(
+    document.querySelectorAll(
+      '[data-test-id="mainRoomList"], [data-testid="mainRoomList"], [aria-label="hotelRoomList"]'
+    )
+  );
+  const root = roots.find(
+    (element) => visible(element) && !element.closest('[role="dialog"], [aria-modal="true"]')
+  );
+  if (!root) return { saleRows: [], scope: 'main_room_list_missing' };
+  const markers = Array.from(root.querySelectorAll('div, span, p, h2, h3, [role="heading"]'))
+    .slice(0, 600)
+    .filter(
+      (element) =>
+        visible(element) &&
+        /^以下房间可满足您的部分要求[:：]?$/.test((element.innerText || '').trim())
+    );
+  const saleRows = [];
+  let unsupportedKeyCount = 0;
+  const rows = Array.from(root.querySelectorAll('[data-saleroom-key]')).slice(0, 160);
+  const readPrice = (row, label) => {
+    const values = Array.from(row.querySelectorAll('[aria-label]'))
+      .filter((element) => visible(element) && element.getAttribute('aria-label').startsWith(label))
+      .map((element) => {
+        const text = element.getAttribute('aria-label') + ' ' + (element.innerText || '');
+        const match = text.match(/(?:¥|￥)\s*([\d,]+(?:\.\d+)?)/) || text.match(/(\d+(?:\.\d+)?)/);
+        return match ? Number(match[1].replace(/,/g, '')) : null;
+      })
+      .filter((value) => value > 0);
+    const unique = [...new Set(values)];
+    return unique.length === 1 ? unique[0] : null;
+  };
+  for (const row of rows) {
+    if (!visible(row) || row.closest('[role="dialog"], [aria-modal="true"]')) continue;
+    const saleRoomKey = row.getAttribute('data-saleroom-key');
+    if (!/^\d+$/.test(String(saleRoomKey))) {
+      unsupportedKeyCount += 1;
+      continue;
+    }
+    if (targetKeys.length && !targetKeys.includes(saleRoomKey)) continue;
+    const text = (row.innerText || '').slice(0, 1800);
+    const icons = Array.from(row.querySelectorAll('[class~="ic-adult"]')).filter(visible).length;
+    const occupancyLabel = text.match(/(\d+)人入住/);
+    const afterPartialMarker = markers.some((marker) =>
+      Boolean(marker.compareDocumentPosition(row) & 4)
+    );
+    saleRows.push({
+      saleRoomKey,
+      displayText: text,
+      current: readPrice(row, 'Current price'),
+      original: readPrice(row, 'Original price'),
+      basis: /(?:^|\s)均(?:\s|$)|每晚均价/.test(text) ? 'nightly_average' : 'display_unknown',
+      adultIcons: icons || null,
+      occupancy: occupancyLabel ? Number(occupancyLabel[1]) : icons || null,
+      matchStatus: markers.length ? (afterPartialMarker ? 'partial' : 'full') : 'unknown',
+      breakfast: (text.match(/无早餐|\d+份早餐|含早餐/) || [])[0] || '',
+      payment: (text.match(/在线付|到店付(?:需担保)?/) || [])[0] || '',
+      cancellation: (text.match(/[^\n]{0,50}(?:免费取消|不可取消)/) || [])[0] || '',
+      conditions: [
+        ...new Set(text.split(/\s+/).filter((part) => /会员|贵宾价|专享|折扣券|钻石价/.test(part)))
+      ]
+    });
+    if (saleRows.length >= 12) break;
+  }
+  return { saleRows, unsupportedKeyCount, scope: 'main_room_list' };
+}
+
+function buildSalePlanVerificationExpression(targetKeys = []) {
+  return (
+    '(' +
+    collectVisibleSalePlanRows.toString() +
+    ')(' +
+    JSON.stringify(
+      targetKeys
+        .map(String)
+        .filter((key) => /^\d+$/.test(key))
+        .slice(0, 12)
+    ) +
+    ')'
+  );
+}
+
+module.exports.collectVisibleSalePlanRows = collectVisibleSalePlanRows;
+module.exports.buildSalePlanVerificationExpression = buildSalePlanVerificationExpression;

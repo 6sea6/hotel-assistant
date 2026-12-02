@@ -2,6 +2,259 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { collectRoomCandidatesFromPayload } = require('../src/scraper/structured-extractor');
+const { mergeRoomCandidates, selectMatchingRooms } = require('../src/scraper/room-logic');
+const { verifySalePlanRows } = require('../src/scraper/edge-capture-modules/edge-dom-extract');
+const { buildEligibleRoomRecords } = require('../src/hotel-record');
+
+test('logged-in offline sample retains four whole plans, price basis and query context', () => {
+  const sample = require('../../docs/ctrip-logged-in-sample.json');
+  const template = {
+    room_count: sample.adults,
+    check_in_date: sample.checkIn,
+    check_out_date: sample.checkOut,
+    ctrip_url: 'https://hotels.ctrip.com/hotels/detail/?hotelId=134191988',
+    sampled_at: sample.observedDate
+  };
+  const payload = {
+    roomList: [],
+    compensatedRooms: { roomList: [] },
+    physicRoomMap: { 10: { id: 10, name: '云居家庭房' }, 20: { id: 20, name: '云舒大床房' } },
+    saleRoomMap: {}
+  };
+  const visibleRows = sample.rows.map((row) => {
+    const current = Number(
+      row.conditions.find((text) => text.startsWith('Current')).match(/\d+/)[0]
+    );
+    const original = Number(
+      row.conditions.find((text) => text.startsWith('Original')).match(/\d+/)[0]
+    );
+    const key = String(row.saleRoomId);
+    const physicalId = row.adultIcons === 3 ? 10 : 20;
+    payload.saleRoomMap[key] = {
+      id: row.saleRoomId,
+      physicalRoomId: physicalId,
+      guestCountInfo: { guestCount: row.adultIcons },
+      mealInfo: { title: row.conditions[0] },
+      cancelInfo: { title: row.conditions[1] },
+      payInfo: { title: '在线付' },
+      averagePrice: current,
+      displayPrice: current + 10,
+      originalPrice: original,
+      discountPrice: 1,
+      minPrice: 1,
+      payAmount: 1,
+      comparingAmount: 1,
+      is_notsatisfied: row.partialMatch,
+      notsatisfied_type: row.partialReason,
+      tagInfoList: [{ tagTitle: '黄金贵宾价' }, { tagTitle: '折扣券' }]
+    };
+    const partition =
+      row.partialMatch === 'T' ? payload.compensatedRooms.roomList : payload.roomList;
+    partition.push({ key: physicalId, subRoomList: [{ skey: key, sRoomId: row.saleRoomId }] });
+    return {
+      saleRoomKey: key,
+      current,
+      original,
+      basis: 'nightly_average',
+      occupancy: row.adultIcons,
+      adultIcons: row.adultIcons,
+      matchStatus: row.partialMatch === 'T' ? 'partial' : 'full',
+      breakfast: row.conditions[0],
+      payment: '在线付',
+      cancellation: row.conditions[1],
+      conditions: ['黄金贵宾价', '折扣券']
+    };
+  });
+  // This is an adapter built from observed visible fields, not a captured API schema.
+  const rooms = mergeRoomCandidates(collectRoomCandidatesFromPayload(payload, template));
+  assert.equal(rooms.length, 4);
+  assert.deepEqual(
+    rooms.map((room) => room.price),
+    [276, 319, 205, 226]
+  );
+  assert.equal(verifySalePlanRows(rooms, { saleRows: visibleRows }), 4);
+  const selected = selectMatchingRooms(rooms, template);
+  assert.deepEqual(
+    selected.map((room) => room.price),
+    [276, 319]
+  );
+  assert.deepEqual(
+    selected.map((room) => room.sale_plan.breakfast),
+    ['无早餐', '2份早餐']
+  );
+  const records = buildEligibleRoomRecords(
+    template,
+    { hotel_name: sample.hotelName, eligible_rooms: selected },
+    {},
+    template
+  );
+  assert.deepEqual(
+    records.map((record) => record.total_price),
+    [null, null]
+  );
+  assert.deepEqual(
+    records.map((record) => record.price_details.estimated_total),
+    [552, 638]
+  );
+  assert.equal(records[0].price_details.original, 369);
+  assert.equal(records[0].price_details.settlement_verified, false);
+  assert.equal(records[0].query_context.nights, 2);
+  assert.deepEqual(records[0].price_details.conditions, ['黄金贵宾价', '折扣券']);
+  // Lower observations choose the entire plan, even when another raw is longer.
+  const lower = {
+    ...selected[0],
+    price: 270,
+    total_price: 541,
+    raw: 'lower whole observation',
+    price_details: { ...selected[0].price_details, current: 270, explicit_total: 541 }
+  };
+  const merged = mergeRoomCandidates([selected[0], lower]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].price, 270);
+  assert.equal(merged[0].raw, lower.raw);
+  assert.equal(merged[0].total_price, 541);
+  const conflicting = { ...visibleRows[0], current: 999 };
+  verifySalePlanRows(selected, { saleRows: [conflicting, visibleRows[1]] });
+  assert.equal(selected[0].dom_verification.status, 'conflict');
+  assert.deepEqual(
+    selectMatchingRooms(selected, template).map((room) => room.price),
+    [319]
+  );
+  const ambiguous = collectRoomCandidatesFromPayload(
+    {
+      roomName: '家庭房',
+      occupancy: 3,
+      minPrice: 1,
+      discountPrice: 93,
+      payAmount: 205,
+      comparingAmount: 369
+    },
+    template
+  );
+  assert.equal(ambiguous.length, 0);
+  const explicit = collectRoomCandidatesFromPayload(
+    {
+      roomName: '家庭房',
+      occupancy: 3,
+      averagePrice: 276,
+      totalPrice: 553,
+      priceInfo: { totalPrice: 557 }
+    },
+    template
+  )[0];
+  assert.equal(explicit.price, 276);
+  assert.equal(explicit.total_price, 557); // precedence, not the smaller number
+  const { assertSafeWriteResult } = require('../../src/main/ai/scraper-task-input');
+  const unknownMatchPayload = JSON.parse(JSON.stringify(payload));
+  delete unknownMatchPayload.saleRoomMap[visibleRows[0].saleRoomKey].is_notsatisfied;
+  const unknownMatch = collectRoomCandidatesFromPayload(unknownMatchPayload, template).find(
+    (room) => room.sale_plan.saleRoomId === visibleRows[0].saleRoomKey
+  );
+  assert.equal(unknownMatch.match_details.status, 'unknown');
+  verifySalePlanRows([unknownMatch], { saleRows: [{ ...visibleRows[0], matchStatus: 'partial' }] });
+  assert.equal(unknownMatch.match_details.status, 'partial');
+  assert.equal(unknownMatch.match_details.api_status, 'unknown');
+  const partialSelected = selectMatchingRooms([unknownMatch], template);
+  assert.equal(partialSelected.length, 0);
+  const partialRecords = buildEligibleRoomRecords(
+    template,
+    { eligible_rooms: partialSelected },
+    {},
+    template
+  );
+  assert.equal(partialRecords.length, 0);
+  assert.equal(
+    assertSafeWriteResult({
+      success: true,
+      eligibleCount: partialRecords.length,
+      displayPrice: 276,
+      eligibleHotels: partialRecords
+    }).ok,
+    false
+  );
+  assert.equal(
+    assertSafeWriteResult({
+      success: true,
+      eligibleCount: 1,
+      eligibleHotels: [{ daily_price: 276, match_details: unknownMatch.match_details }]
+    }).ok,
+    false
+  );
+  // Compound keys are deliberately unsupported; even equality with a rateKey
+  // is insufficient without evidence of its mapping. No token is retained.
+  for (const saleRows of [
+    [{ ...visibleRows[1], saleRoomKey: visibleRows[1].saleRoomKey + '_opaque-fixture' }],
+    [visibleRows[1], visibleRows[1]]
+  ]) {
+    const room = {
+      ...rooms[1],
+      sale_plan: { ...rooms[1].sale_plan, rateKey: visibleRows[1].saleRoomKey + '_opaque-fixture' }
+    };
+    assert.equal(verifySalePlanRows([room], { saleRows }), 0);
+    assert.equal(room.dom_verification.status, 'unverified');
+    assert.equal(room.dom_verification.evidence, undefined);
+    assert.doesNotMatch(JSON.stringify(room.dom_verification), /opaque-fixture/);
+  }
+  const unknownPricePayload = JSON.parse(JSON.stringify(payload));
+  delete unknownPricePayload.saleRoomMap[visibleRows[0].saleRoomKey].averagePrice;
+  const unknownPrice = collectRoomCandidatesFromPayload(unknownPricePayload, template).find(
+    (room) => room.sale_plan.saleRoomId === visibleRows[0].saleRoomKey
+  );
+  const unknownRecord = buildEligibleRoomRecords(
+    template,
+    { eligible_rooms: [unknownPrice] },
+    {},
+    template
+  )[0];
+  assert.equal(unknownRecord.daily_price, null);
+  assert.equal(unknownRecord.price_details.current, 286);
+  assert.equal(unknownRecord.price_details.estimated_total, null);
+  assert.equal(selectMatchingRooms([unknownPrice, rooms[1]], template)[0].price, 319);
+  const opaquePayload = JSON.parse(JSON.stringify(payload));
+  const originalId = visibleRows[0].saleRoomKey;
+  opaquePayload.saleRoomMap[originalId + '_api-opaque-fixture'] =
+    opaquePayload.saleRoomMap[originalId];
+  delete opaquePayload.saleRoomMap[originalId];
+  opaquePayload.roomList[0].subRoomList[0].skey = originalId + '_api-opaque-fixture';
+  opaquePayload.roomList[0].subRoomList[0].roomToken = 'api-opaque-fixture';
+  const opaqueRoom = collectRoomCandidatesFromPayload(opaquePayload, template).find(
+    (room) => room.sale_plan.saleRoomId === originalId
+  );
+  assert.equal(opaqueRoom.sale_plan.rateKey, '');
+  assert.doesNotMatch(JSON.stringify(opaqueRoom), /api-opaque-fixture/);
+  const { normalizeHotelPayload } = require('../../src/main/domain/hotel-normalizer');
+  const normalized = normalizeHotelPayload({ ...unknownRecord, daily_price: 286 });
+  assert.equal(normalized.daily_price, null);
+  const {
+    getPerPersonDailyPrice,
+    filterHotelsByPerPersonDailyPrice
+  } = require('../src/result-price-filter');
+  assert.equal(getPerPersonDailyPrice(normalized), null);
+  assert.deepEqual(filterHotelsByPerPersonDailyPrice([normalized], 1).hotels, [normalized]);
+  const quoted = {
+    success: true,
+    eligibleCount: 1,
+    dailyPrice: null,
+    totalPrice: null,
+    displayPrice: normalized.price_details.current,
+    eligibleHotels: [normalized]
+  };
+  assert.equal(assertSafeWriteResult(quoted).ok, true);
+  const { getVisibleLoginRetryNeed } = require('../../src/main/ai/ctrip-login-retry');
+  assert.equal(getVisibleLoginRetryNeed(quoted).needed, false);
+  const { isSoftPriceFailureResult } = require('../src/adaptive-detail-scheduler');
+  assert.equal(
+    isSoftPriceFailureResult({ ...quoted, pageSnapshot: { edge_fallback_used: true } }),
+    false
+  );
+  const { buildRunSummary } = require('../src/cli/run-summary');
+  for (const reportLevel of ['normal', 'off']) {
+    const summary = buildRunSummary({ ...quoted, reportLevel });
+    assert.equal(summary.dailyPrice, null);
+    assert.equal(summary.displayPrice, 286);
+    assert.equal(assertSafeWriteResult(summary).ok, true);
+  }
+});
 
 test('collectRoomCandidatesFromPayload keeps priced saleRoomMap entries even when roomList omits them', () => {
   const payload = {

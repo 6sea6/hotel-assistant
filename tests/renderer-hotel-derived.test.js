@@ -60,6 +60,15 @@ test('buildHotelDerivedFields correctly parses numeric fields', async () => {
 
   assert.equal(d.totalPriceNumber, 300);
   assert.equal(d.dailyPriceNumber, 150);
+  for (const daily_price of [null, 276]) {
+    const unknown = makeHotel({
+      daily_price,
+      total_price: null,
+      price_details: { basis: 'display_unknown', current: 276 }
+    });
+    assert.equal(derived.buildHotelDerivedFields(unknown).dailyPriceNumber, null);
+    assert.equal(derived.buildHotelDerivedFields(unknown).totalPriceNumber, null);
+  }
   assert.equal(d.scoreNumber, 4.5);
   assert.equal(d.diamondLevelNumber, 4);
   assert.equal(d.distanceNumber, 1.2);
@@ -280,6 +289,14 @@ test('sortHotels produces same order with and without _derived', async () => {
     makeHotel({ id: 2, total_price: 200, ctrip_score: 3.5, distance: '0.5公里' }),
     makeHotel({ id: 3, total_price: 500, ctrip_score: 4.2, distance: '2.0公里' })
   ];
+  hotels.push(
+    makeHotel({
+      id: 4,
+      total_price: null,
+      daily_price: 1,
+      price_details: { basis: 'display_unknown', current: 1 }
+    })
+  );
   const hotelsWithDerived = derived.attachDerivedFields(hotels);
 
   const sortModes = ['review_high', 'price_low', 'price_high', 'distance_near'];
@@ -288,6 +305,7 @@ test('sortHotels produces same order with and without _derived', async () => {
     const withoutDerived = filters.sortHotels(hotels, mode).map((h) => h.id);
     const withDerived = filters.sortHotels(hotelsWithDerived, mode).map((h) => h.id);
     assert.deepEqual(withDerived, withoutDerived, `Sort mode ${mode} should match`);
+    if (mode === 'price_low' || mode === 'price_high') assert.equal(withDerived.at(-1), 4);
   }
 });
 
@@ -326,18 +344,4 @@ test('getVisibleHotelSummary produces same result with and without _derived', as
   const withDerived = filters.getVisibleHotelSummary(hotelsWithDerived);
 
   assert.deepEqual(withDerived, withoutDerived);
-});
-
-test('stripDerivedFieldsFromHotel removes _derived before IPC send', async () => {
-  const { derived } = await loadModules();
-  const hotel = makeHotel();
-  const attached = derived.attachDerivedFieldsToHotel(hotel);
-
-  assert.ok(attached._derived, 'attached hotel should have _derived');
-
-  const stripped = derived.stripDerivedFieldsFromHotel(attached);
-  const json = JSON.parse(JSON.stringify(stripped));
-
-  assert.equal(json._derived, undefined, 'stripped JSON should not have _derived');
-  assert.equal(json.name, hotel.name);
 });

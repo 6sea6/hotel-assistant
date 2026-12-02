@@ -26,6 +26,8 @@ const { refreshExistingCtripHotels, runRefreshHotelBatch } = require('./refresh-
 const { buildLoginRetrySummary, getVisibleLoginRetryNeed } = require('./ctrip-login-retry');
 
 const LOGIN_REQUIRED_ABORT_CODE = 'CTRIP_LOGIN_REQUIRED_ABORT';
+const { withStoreTransaction } =
+  require('../shared-compare-app').requireSharedCompareAppModule('store-transaction.js');
 
 function isHardLoginRequiredEvent(event = {}) {
   if (!event || event.type !== 'edge:login-required') {
@@ -120,6 +122,7 @@ async function runCollectTask(scraperPath, input, workDir, context, options = {}
   const { runHotelImportTask } = await loadScraperModule(scraperPath, 'task-runner.js');
   const abortOnLoginRequired = Boolean(options.abortOnLoginRequired);
   let loginRequiredEvent = null;
+  let pauseDetails = null;
   let signal = context.signal;
   let cleanup = () => {};
   let onEvent = context.onEvent;
@@ -143,6 +146,7 @@ async function runCollectTask(scraperPath, input, workDir, context, options = {}
     }
 
     onEvent = (event) => {
+      if (event?.type === 'task:paused') pauseDetails = event.details;
       if (!loginRequiredEvent && isHardLoginRequiredEvent(event)) {
         loginRequiredEvent = event;
         if (typeof context.onEvent === 'function') {
@@ -169,16 +173,16 @@ async function runCollectTask(scraperPath, input, workDir, context, options = {}
       perfLogDir: resolveRootPerfLogDir()
     });
   } catch (error) {
-    if (loginRequiredEvent && !(context.signal && context.signal.aborted)) {
-      return buildLoginInterruptedCollectResult(loginRequiredEvent);
-    }
-    if (error.accessIssue)
+    if (context.signal?.aborted) throw error;
+    if (error.accessIssue || pauseDetails?.accessIssue)
       return {
         success: false,
         status: 'paused',
-        accessIssue: error.accessIssue,
+        accessIssue: error.accessIssue || pauseDetails.accessIssue,
+        resumeTaskId: error.resumeTaskId || pauseDetails?.resumeTaskId || input.resumeTaskId || '',
         error: error.message
       };
+    if (loginRequiredEvent) return buildLoginInterruptedCollectResult(loginRequiredEvent);
     throw error;
   } finally {
     cleanup();
@@ -303,9 +307,20 @@ async function collectAndWriteCtripHotel(input, context = {}) {
     try {
       assertNotCancelled(context.signal);
       if (input.confirmLoginRecovery === true) {
+        let recoveryUrl = '';
+        if (input.resumeTaskId) {
+          const { readPendingDetailUrl } = await loadScraperModule(
+            scraperPath,
+            'task-checkpoint.js'
+          );
+          recoveryUrl = readPendingDetailUrl(
+            path.join(workDir, 'output', 'task-progress'),
+            input.resumeTaskId
+          );
+        }
         const manualStartedAt = Date.now();
         const confirmation = await openVisibleEdgeLogin(
-          { ...input, url: getLoginRetryUrl(input) },
+          { ...input, url: isCtripHotelUrl(recoveryUrl) ? recoveryUrl : getLoginRetryUrl(input) },
           context
         );
         manualWaitIntervals.push([manualStartedAt, Date.now()]);
@@ -325,7 +340,12 @@ async function collectAndWriteCtripHotel(input, context = {}) {
         ? collectResult.retryNeed || buildRetryNeedFromLoginEvent(collectResult.loginRequiredEvent)
         : getVisibleLoginRetryNeed(collectResult);
 
-      if (retryNeed.needed && !(collectResult.loginRetry && collectResult.loginRetry.attempted)) {
+      if (
+        !collectResult.accessIssue &&
+        collectResult.status !== 'paused' &&
+        retryNeed.needed &&
+        !collectResult.loginRetry?.attempted
+      ) {
         const loginRetryUrl = getLoginRetryUrl(input, collectResult);
         const edgeProfilePath = getManagedEdgeProfilePath(workDir);
         if (!collectResult.abortedForLoginRequired) {
@@ -505,7 +525,10 @@ module.exports = {
   assertSafeWriteResult,
   buildScraperArgs,
   createWriteRollbackSnapshot,
-  collectAndWriteCtripHotel,
+  collectAndWriteCtripHotel: (input, context = {}) =>
+    withStoreTransaction(() => collectAndWriteCtripHotel(input, context), {
+      signal: context.signal
+    }),
   getVisibleLoginRetryNeed,
   isCtripHotelUrl,
   isTaskCancelled,

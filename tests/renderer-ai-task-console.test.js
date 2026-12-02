@@ -1407,10 +1407,13 @@ test('Ctrip login-required event keeps one notification until login is confirmed
   const messages = notifications.map(
     (item) => item.querySelector?.('.notification-message')?.textContent || item.textContent
   );
-  const loginNotifications = messages.filter((message) => /需要登录携程/.test(message));
+  const loginNotifications = messages.filter((message) => /完成登录或验证/.test(message));
 
   assert.equal(loginNotifications.length, 1);
-  assert.equal(loginNotifications[0], '需要登录携程，请在弹出的采集浏览器中完成登录后关闭窗口');
+  assert.equal(
+    loginNotifications[0],
+    '请在采集浏览器中完成登录或验证，确认酒店房价可见后点击“恢复采集”。'
+  );
   assert.equal(notifications[0].dataset.dismissed, undefined);
   assert.equal(queueTask.loginNoticeShown, true);
 
@@ -1997,6 +2000,32 @@ test('queued task keeps its frozen per-person ceiling after settings change', as
     url: 'https://hotels.ctrip.com/hotels/456.html'
   });
   assert.equal(noLimitPayload.perPersonDailyPriceMax, undefined);
+});
+
+test('retrying a paused task opens manual confirmation only when required', async () => {
+  installAiAssistantDom('');
+  const { module, state } = await loadAiAssistantModules();
+  state.aiTaskInProgress = true;
+  try {
+    for (const requiresUserAction of [false, true]) {
+      state.aiTaskQueue = [
+        { id: 'busy', status: 'running' },
+        {
+          id: 'paused',
+          status: 'paused',
+          template: { id: 't', name: '测试' },
+          url: 'https://hotels.ctrip.com/hotels/101.html',
+          console: { collectResult: { resumeTaskId: 'saved', accessIssue: { requiresUserAction } } }
+        }
+      ];
+      module.retryAiQueueTask('paused');
+      assert.equal(state.aiTaskQueue.at(-1).resumeTaskId, 'saved');
+      assert.equal(state.aiTaskQueue.at(-1).confirmLoginRecovery, requiresUserAction);
+    }
+  } finally {
+    state.aiTaskInProgress = false;
+    state.aiTaskQueue = [];
+  }
 });
 
 test('AI collect task auto-detects Ctrip URL inside mixed text as URL input', async () => {

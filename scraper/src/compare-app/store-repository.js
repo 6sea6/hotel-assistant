@@ -2,7 +2,8 @@ const { requireSharedCompareAppModule } = require('./shared-module');
 const { BASE_COMPARE_APP_SETTINGS, DEPRECATED_COMPARE_APP_SETTING_KEYS } =
   requireSharedCompareAppModule('constants.js');
 const { createDefaultStore } = require('../constants');
-const { readJsonFile, writeJsonFile } = require('../utils');
+const { readCompareStore, saveCompareStore } =
+  requireSharedCompareAppModule('store-transaction.js');
 const { getCompareAppDataFolder, getCompareAppPaths } = require('./path-resolver');
 
 function getCompareAppStorePath(options = {}) {
@@ -11,7 +12,7 @@ function getCompareAppStorePath(options = {}) {
 
 function loadCompareAppStore(options = {}) {
   const filePath = getCompareAppStorePath(options);
-  const store = readJsonFile(filePath, createDefaultStore());
+  const store = readCompareStore(filePath, createDefaultStore());
   const normalizedSettings = {
     ...BASE_COMPARE_APP_SETTINGS,
     ...((store && store.settings) || {})
@@ -20,16 +21,14 @@ function loadCompareAppStore(options = {}) {
     delete normalizedSettings[key];
   }
 
-  if (JSON.stringify(normalizedSettings) !== JSON.stringify((store && store.settings) || {})) {
-    store.settings = normalizedSettings;
-    writeJsonFile(filePath, store);
-  }
+  // Defaults are a read view. A collector must not migrate or replace user settings.
+  store.settings = normalizedSettings;
 
   return store;
 }
 
 function saveCompareAppStore(store, options = {}) {
-  writeJsonFile(getCompareAppStorePath(options), store);
+  saveCompareStore(getCompareAppStorePath(options), store, { fields: ['hotels'] });
 }
 
 module.exports = {

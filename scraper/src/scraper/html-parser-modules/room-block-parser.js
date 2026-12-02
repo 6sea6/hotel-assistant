@@ -1,6 +1,6 @@
 const cheerio = require('cheerio');
 const { normalizeText, pickFirst, toNumber, extractFirstMatch } = require('../../utils');
-const { normalizeRoomCandidate } = require('../room-logic');
+const { normalizeRoomCandidate, mergeRoomCandidates } = require('../room-logic');
 const { getBedTypeCounts } = require('../room-type-rules');
 
 const ROOM_TITLE_SUFFIXES = [
@@ -77,8 +77,7 @@ function isAddOnFeePriceContext(source, matchIndex, matchedText = '') {
   }
   if (
     /(?:addBed|加床|婴儿床)/i.test(localContext) &&
-    (/(?:每人|每位)\s*$/.test(immediateBefore) ||
-      /^\s*[/／]\s*(?:人|位|次)/.test(immediateAfter))
+    (/(?:每人|每位)\s*$/.test(immediateBefore) || /^\s*[/／]\s*(?:人|位|次)/.test(immediateAfter))
   ) {
     return true;
   }
@@ -308,17 +307,7 @@ function extractStaticRoomCandidatesFromHtml(html) {
 }
 
 function dedupeRoomBlocks(blocks) {
-  const deduped = [];
-  const seen = new Set();
-  for (const block of blocks) {
-    const key = `${block.title}-${block.occupancy || ''}-${block.price || ''}-${block.price_locked ? 'locked' : 'open'}`;
-    if (seen.has(key)) {
-      continue;
-    }
-    seen.add(key);
-    deduped.push(block);
-  }
-  return deduped;
+  return mergeRoomCandidates(blocks);
 }
 
 function findRoomBlocksFromText(text) {

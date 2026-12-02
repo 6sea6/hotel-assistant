@@ -668,95 +668,43 @@ test('scraper runner perfLogDir is independent of workDir', () => {
   assert.ok(!perfLogDir.includes('scraper-data'));
 });
 
-test('AI scraper write rollback restores compare-app store snapshot', async (t) => {
-  const tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-write-rollback-'));
-  const previousDataDir = process.env.HOTEL_COMPARE_APP_DATA_DIR;
-  const previousSharedDir = process.env.HOTEL_COMPARE_SHARED_DIR;
-  const storePath = path.join(tempDataDir, 'hotel-data.json');
-  const originalStore = {
-    hotels: [{ id: 'existing-hotel', name: '原有酒店' }],
-    templates: [{ id: 'tpl-1', name: '武汉模板' }],
-    settings: { theme: 'totoro-blue' }
-  };
+test('AI rollback discards staged changes without replacing user edits', async (t) => {
+  const {
+    withStoreTransaction,
+    readCompareStore,
+    saveCompareStore
+  } = require('../shared/compare-app/store-transaction');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-write-rollback-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const storePath = path.join(directory, 'hotel-data.json');
+  const original = { hotels: [{ id: 1, name: 'original' }], settings: { theme: 'old' } };
+  fs.writeFileSync(storePath, JSON.stringify(original));
   const events = [];
-
-  process.env.HOTEL_COMPARE_APP_DATA_DIR = tempDataDir;
-  process.env.HOTEL_COMPARE_SHARED_DIR = path.resolve(__dirname, '..', 'shared', 'compare-app');
-  fs.writeFileSync(storePath, JSON.stringify(originalStore, null, 2), 'utf8');
-
-  t.after(() => {
-    if (previousDataDir === undefined) {
-      delete process.env.HOTEL_COMPARE_APP_DATA_DIR;
-    } else {
-      process.env.HOTEL_COMPARE_APP_DATA_DIR = previousDataDir;
-    }
-    if (previousSharedDir === undefined) {
-      delete process.env.HOTEL_COMPARE_SHARED_DIR;
-    } else {
-      process.env.HOTEL_COMPARE_SHARED_DIR = previousSharedDir;
-    }
-    fs.rmSync(tempDataDir, { recursive: true, force: true });
-  });
-
-  const rollbackState = {};
-  await createWriteRollbackSnapshot(resolveScraperPath(), rollbackState);
-  fs.writeFileSync(
-    storePath,
-    JSON.stringify(
-      {
-        hotels: [...originalStore.hotels, { id: 'cancelled-task-hotel', name: '本次任务写入酒店' }],
-        templates: [],
-        settings: {}
-      },
-      null,
-      2
-    ),
-    'utf8'
+  await assert.rejects(
+    withStoreTransaction(async () => {
+      const rollbackState = {};
+      await createWriteRollbackSnapshot(resolveScraperPath(), rollbackState);
+      const staged = readCompareStore(storePath);
+      staged.hotels.push({ id: 2, name: 'task' });
+      saveCompareStore(storePath, staged);
+      fs.writeFileSync(storePath, JSON.stringify({ ...original, settings: { theme: 'manual' } }));
+      const result = restoreWriteRollbackSnapshot(rollbackState, {
+        onEvent: (event) => events.push(event)
+      });
+      assert.equal(result.restored, true);
+      throw new Error('cancelled');
+    }),
+    /cancelled/
   );
-
-  const result = restoreWriteRollbackSnapshot(rollbackState, {
-    onEvent(event) {
-      events.push(event);
-    }
+  assert.deepEqual(JSON.parse(fs.readFileSync(storePath)), {
+    ...original,
+    settings: { theme: 'manual' }
   });
-
-  assert.equal(result.restored, true);
-  assert.deepEqual(JSON.parse(fs.readFileSync(storePath, 'utf8')), originalStore);
-  assert.ok(events.some((event) => event.type === 'write:rollback-start'));
   assert.ok(events.some((event) => event.type === 'write:rollback-done'));
 });
 
-test('AI scraper write rollback removes a store file created after the snapshot', async (t) => {
-  const tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-write-rollback-missing-'));
-  const previousDataDir = process.env.HOTEL_COMPARE_APP_DATA_DIR;
-  const previousSharedDir = process.env.HOTEL_COMPARE_SHARED_DIR;
-  const storePath = path.join(tempDataDir, 'hotel-data.json');
-
-  process.env.HOTEL_COMPARE_APP_DATA_DIR = tempDataDir;
-  process.env.HOTEL_COMPARE_SHARED_DIR = path.resolve(__dirname, '..', 'shared', 'compare-app');
-
-  t.after(() => {
-    if (previousDataDir === undefined) {
-      delete process.env.HOTEL_COMPARE_APP_DATA_DIR;
-    } else {
-      process.env.HOTEL_COMPARE_APP_DATA_DIR = previousDataDir;
-    }
-    if (previousSharedDir === undefined) {
-      delete process.env.HOTEL_COMPARE_SHARED_DIR;
-    } else {
-      process.env.HOTEL_COMPARE_SHARED_DIR = previousSharedDir;
-    }
-    fs.rmSync(tempDataDir, { recursive: true, force: true });
-  });
-
-  const rollbackState = {};
-  await createWriteRollbackSnapshot(resolveScraperPath(), rollbackState);
-  fs.writeFileSync(storePath, JSON.stringify({ hotels: [{ id: 'new' }] }, null, 2), 'utf8');
-
-  const result = restoreWriteRollbackSnapshot(rollbackState);
-
-  assert.equal(result.restored, true);
-  assert.equal(fs.existsSync(storePath), false);
+test('AI rollback rejects uncoordinated snapshot writes', async () => {
+  await assert.rejects(createWriteRollbackSnapshot(resolveScraperPath(), {}), /事务/);
 });
 
 test('AI scraper cancellation detector accepts abort signals and cancellation errors', () => {
@@ -923,7 +871,9 @@ test('direct AI refresh passes batch concurrency to scraper runner', async (t) =
       context.onEvent({ type: 'refresh:summary', message: '更新完成' });
       return {
         success: true,
-        totalHotelCount: 2,
+        totalHotelCount: 3,
+        resumedHotelCount: 1,
+        message: '沿用之前已提交的 1 家，本次更新 2 家。',
         updatedHotelCount: 2,
         updatedRoomTypeCount: 4,
         deletedRoomTypeCount: 0,
@@ -978,6 +928,9 @@ test('direct AI refresh passes batch concurrency to scraper runner', async (t) =
   assert.equal(calls[0].input.batchConcurrency, 3);
   assert.equal(calls[0].context.dataFolderPath, 'E:/实验/1/宾馆比较助手');
   assert.equal(result.collectResult.updatedHotelCount, 2);
+  assert.equal(result.collectResult.resumedHotelCount, 1);
+  assert.equal(result.collectResult.message, result.message);
+  assert.deepEqual(result.taskStatus.result, result.collectResult);
   assert.ok(
     events.some(
       (event) => event.channel === 'ai:task:event' && event.payload.type === 'refresh:summary'
@@ -1473,6 +1426,15 @@ test('AI scraper retry detector asks for visible login only when Ctrip price is 
   });
 
   assert.equal(priced.needed, false);
+  for (const priceEvidence of [{ dailyPrice: 276 }, { eligibleHotels: [{ daily_price: 276 }] }]) {
+    const nightly = { success: true, eligibleCount: 1, totalPrice: null, ...priceEvidence };
+    assert.equal(getVisibleLoginRetryNeed(nightly).needed, false);
+    assert.equal(assertSafeWriteResult(nightly).ok, true);
+    assert.equal(
+      assertSafeWriteResult({ ...nightly, pageSnapshot: { capture_complete: false } }).ok,
+      false
+    );
+  }
 });
 
 test('AI scraper write guard rejects login-required results even when price exists', () => {

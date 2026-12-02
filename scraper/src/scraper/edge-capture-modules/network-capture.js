@@ -1,4 +1,5 @@
 const { attachCtripCdpGuard } = require('../ctrip-cdp-guard');
+const { assertCapturedDetailUrl } = require('./target-reuse');
 const { evaluateInSession } = require('../cdp-utils');
 const { parseHotelIdFromUrl } = require('../../ctrip-url');
 const { mergeRoomCandidates, selectBestRoom, selectMatchingRooms } = require('../room-logic');
@@ -355,6 +356,8 @@ async function captureRoomCandidatesWithEdge(url, template, edgeSessionOptions =
       trackedUrls,
       debugHotelId,
       roomBlocks,
+      template,
+      matchingOptions: options.matchingOptions || {},
       perf,
       signal,
       apiCaptureComplete,
@@ -379,12 +382,21 @@ async function captureRoomCandidatesWithEdge(url, template, edgeSessionOptions =
         };
       }
     );
-    const html = await evaluateInSession(
+    const snapshot = await evaluateInSession(
       connection,
       sessionId,
-      'document.documentElement.outerHTML',
+      '({ url: location.href, html: document.documentElement.outerHTML })',
       { signal }
     );
+    assertCapturedDetailUrl(snapshot?.url, url);
+    const { frameTree } = await connection.send(
+      'Page.getFrameTree',
+      {},
+      sessionId,
+      buildCdpSendOptions(signal)
+    );
+    networkTracker.assertCurrentFrame(frameTree?.frame);
+    const html = snapshot.html;
     if (!selectedRoom) {
       return {
         html,
@@ -442,9 +454,8 @@ async function captureRoomCandidatesWithEdge(url, template, edgeSessionOptions =
       spiderErrorCodes: [],
       edgeWaitedForSettle: Boolean(settleStats),
       settleStats,
-      bookingUnavailable: Boolean(domExtractResult && domExtractResult.bookingUnavailable),
-      bookingUnavailableReason:
-        (domExtractResult && domExtractResult.bookingUnavailableReason) || '',
+      bookingUnavailable: false,
+      bookingUnavailableReason: '',
       ...buildLoginPromptResultFields(loginPromptDetection),
       error: error && error.message ? error.message : 'edge-cdp fallback failed with unknown error'
     };

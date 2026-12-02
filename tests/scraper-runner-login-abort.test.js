@@ -25,6 +25,97 @@ function restoreMock(mock) {
   }
 }
 
+test('structured pauses keep the checkpoint when a login hint precedes the access error', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scraper-structured-pause-'));
+  const runnerPath = require.resolve('../src/main/ai/scraper-runner');
+  const previousRunner = require.cache[runnerPath];
+  delete require.cache[runnerPath];
+  const accessIssue = { kind: 'risk_control', requiresUserAction: true };
+  const doneUrl = 'https://hotels.ctrip.com/hotels/101.html';
+  const pendingUrl = 'https://hotels.ctrip.com/hotels/202.html?checkIn=2026-12-04';
+  const checkpointModule = require('../scraper/src/task-checkpoint');
+  let openedUrl = '';
+  let calls = 0;
+  const paths = installMock('../src/main/ai/scraper-paths', {
+    resolveScraperPath: () => dir,
+    resolveScraperWorkDir: () => dir,
+    resolveRootPerfLogDir: () => dir,
+    ensureScraperRuntimeDirs() {},
+    withScraperEnvironment: (_data, _scraper, task) => task(),
+    async loadScraperModule(_path, name) {
+      if (name === 'task-checkpoint.js') return checkpointModule;
+      if (name === 'cli/auto-edge.js')
+        return {
+          runInteractiveEdgeLoginPrep: async ({ url }) => {
+            openedUrl = url;
+            return { loginConfirmed: false };
+          }
+        };
+      assert.equal(name, 'task-runner.js');
+      return {
+        async runHotelImportTask(_args, { onEvent }) {
+          calls++;
+          onEvent({ type: 'edge:login-required', details: { actionRequired: true } });
+          onEvent({ type: 'task:paused', details: { accessIssue, resumeTaskId: 'saved-batch' } });
+          throw Object.assign(new Error('携程要求验证'), { accessIssue });
+        }
+      };
+    }
+  });
+  t.after(() => {
+    restoreMock(paths);
+    restoreMock({ resolvedPath: runnerPath, original: previousRunner });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const { collectAndWriteCtripHotel } = require('../src/main/ai/scraper-runner');
+  const result = await collectAndWriteCtripHotel(
+    { url: 'https://hotels.ctrip.com/hotels/list', templateName: '测试' },
+    { dataFolderPath: dir }
+  );
+  assert.equal(calls, 1);
+  assert.equal(result.status, 'paused');
+  assert.deepEqual(result.accessIssue, accessIssue);
+  assert.equal(result.resumeTaskId, 'saved-batch');
+  const checkpoint = new checkpointModule.TaskCheckpoint(
+    path.join(dir, 'output', 'task-progress'),
+    result.resumeTaskId,
+    {}
+  );
+  checkpoint.record('a'.repeat(64), {
+    result: {
+      success: true,
+      resolvedUrl: doneUrl,
+      pageSnapshot: { capture_complete: true }
+    }
+  });
+  checkpoint.pause({ hotelInputs: [{ url: doneUrl }, { url: pendingUrl }] });
+  const resumed = await collectAndWriteCtripHotel(
+    {
+      url: doneUrl,
+      templateName: '测试',
+      resumeTaskId: result.resumeTaskId,
+      confirmLoginRecovery: true
+    },
+    { dataFolderPath: dir }
+  );
+  assert.equal(openedUrl, pendingUrl);
+  const {
+    matchesConfirmationPage,
+    isConfirmedRoomDocument
+  } = require('../scraper/src/cli/login-confirmation');
+  assert.equal(matchesConfirmationPage(doneUrl, pendingUrl), false);
+  assert.equal(matchesConfirmationPage(pendingUrl.replace('12-04', '12-05'), pendingUrl), false);
+  assert.equal(matchesConfirmationPage(pendingUrl, pendingUrl), true);
+  const page = { id: 'main', loaderId: 'B', url: pendingUrl };
+  assert.equal(
+    isConfirmedRoomDocument({ loaderId: 'A', frameId: 'main' }, page, pendingUrl),
+    false
+  );
+  assert.equal(isConfirmedRoomDocument({ loaderId: 'B', frameId: 'main' }, page, pendingUrl), true);
+  assert.equal(resumed.status, 'paused');
+  assert.equal(calls, 1);
+});
+
 test('collect runner aborts first batch as soon as hard Ctrip login lock is detected', async () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scraper-login-abort-'));
   const scraperRunnerPath = require.resolve('../src/main/ai/scraper-runner');

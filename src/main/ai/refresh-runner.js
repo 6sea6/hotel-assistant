@@ -136,6 +136,7 @@ function toPublicRefreshItem(item = {}) {
     skipReason: item.skipReason || '',
     error: item.error || '',
     retryAfterLogin: Boolean(item.retryAfterLogin),
+    ...(item.collectedAt ? { collectedAt: item.collectedAt } : {}),
     clearReason: item.clearReason || ''
   };
 }
@@ -172,6 +173,9 @@ function mergeRefreshBatchResults(firstPass = {}, retryPass = {}) {
 
   return {
     ...firstPass,
+    status:
+      retryPass.status === 'paused' ? 'paused' : skippedItems.length ? 'partial' : 'completed',
+    accessIssue: retryPass.accessIssue || null,
     effectiveConcurrency: firstPass.effectiveConcurrency,
     updatedHotelCount: updatedItems.length,
     updatedRoomTypeCount: updatedItems.reduce(
@@ -551,6 +555,7 @@ async function refreshExistingCtripHotels(input, context = {}) {
 
   const desktopResult = await withScraperEnvironment(dataFolderPath, scraperPath, async () => {
     const rollbackState = {};
+    let checkpoint;
     const emit = (type, message, details = {}) => {
       if (typeof context.onEvent !== 'function') return;
       context.onEvent({ type, message, details, at: new Date().toISOString() });
@@ -590,27 +595,52 @@ async function refreshExistingCtripHotels(input, context = {}) {
         hotelGroups.get(url).push(hotel);
       }
 
-      const hotelUrls = Array.from(hotelGroups.keys());
-      const totalHotelCount = hotelUrls.length;
+      const queries = Array.from(hotelGroups, ([url, [hotel]]) => ({
+        url,
+        template: hotel.template_id,
+        checkIn: hotel.check_in_date,
+        checkOut: hotel.check_out_date,
+        rooms: hotel.room_count,
+        destination: hotel.destination
+      }));
+      const { TaskCheckpoint } = await loadScraperModule(scraperPath, 'task-checkpoint.js');
+      checkpoint = new TaskCheckpoint(
+        path.join(workDir, 'output', 'task-progress'),
+        input.resumeTaskId || context.taskId || `refresh-${Date.now()}`,
+        { kind: 'refresh', settings: compareAppSettings, queries },
+        Boolean(input.resumeTaskId)
+      );
+      const { pendingUrls: hotelUrls, committedResults } = checkpoint.getRefreshWork(queries);
+      const resumedItems = committedResults.map((result) =>
+        toPublicRefreshItem({
+          url: result.requestedUrl || result.resolvedUrl,
+          hotelName: result.hotelName,
+          status: 'resumed',
+          collectedAt: result.collectedAt
+        })
+      );
+      const totalHotelCount = hotelUrls.length + resumedItems.length;
 
-      if (totalHotelCount === 0) {
-        emit('refresh:scan-done', '当前没有找到带携程链接的宾馆', {
-          total: 0
-        });
+      if (hotelUrls.length === 0) {
+        const message = resumedItems.length
+          ? `已沿用 ${resumedItems.length} 家此前已提交的结果，更新完成。`
+          : '当前没有找到带携程链接的宾馆，未执行更新。';
+        emit('refresh:scan-done', message, { total: totalHotelCount });
         return {
           success: true,
           status: 'completed',
-          totalHotelCount: 0,
+          totalHotelCount,
+          resumedHotelCount: resumedItems.length,
           updatedHotelCount: 0,
           updatedRoomTypeCount: 0,
           deletedRoomTypeCount: 0,
           skippedHotelCount: 0,
-          items: [],
-          message: '当前没有找到带携程链接的宾馆，未执行更新。'
+          items: resumedItems,
+          message
         };
       }
 
-      emit('refresh:scan-done', `找到 ${totalHotelCount} 家有携程链接的宾馆，准备逐家更新`, {
+      emit('refresh:scan-done', `本次待更新 ${hotelUrls.length} 家宾馆`, {
         total: totalHotelCount
       });
 
@@ -635,27 +665,6 @@ async function refreshExistingCtripHotels(input, context = {}) {
       const { applyMatchedTemplate, mergeTemplateWithArgs, validateTemplate } =
         await loadScraperModule(scraperPath, 'template-loader.js');
       const { normalizePlaceName } = await loadScraperModule(scraperPath, 'utils.js');
-      const { TaskCheckpoint } = await loadScraperModule(scraperPath, 'task-checkpoint.js');
-      const checkpoint = new TaskCheckpoint(
-        path.join(workDir, 'output', 'task-progress'),
-        input.resumeTaskId || context.taskId || `refresh-${Date.now()}`,
-        {
-          kind: 'refresh',
-          settings: compareAppSettings,
-          queries: hotelUrls.map((url) => {
-            const hotel = hotelGroups.get(url)[0];
-            return {
-              url,
-              template: hotel.template_id,
-              checkIn: hotel.check_in_date,
-              checkOut: hotel.check_out_date,
-              rooms: hotel.room_count,
-              destination: hotel.destination
-            };
-          })
-        },
-        Boolean(input.resumeTaskId)
-      );
       let edgeSession = null;
 
       try {
@@ -664,7 +673,7 @@ async function refreshExistingCtripHotels(input, context = {}) {
           workDir,
           collectBrowser,
           requestedConcurrency,
-          totalHotelCount,
+          totalHotelCount: hotelUrls.length,
           signal: context.signal,
           confirmLoginRecovery: input.confirmLoginRecovery === true,
           recordManualWait: (ms, start) => {
@@ -758,7 +767,17 @@ async function refreshExistingCtripHotels(input, context = {}) {
             writeResults.push(hotelMerge.removeHotelGroupsFromStore(clearGroups));
           }
 
-          return combineRefreshWriteResults(...writeResults);
+          const writeResult = combineRefreshWriteResults(...writeResults);
+          const appliedUrls = new Set(writeContext.updatedItems.map((item) => item.url));
+          for (const [key, { result }] of checkpoint.completed) {
+            if (
+              !result.writeCommitted &&
+              appliedUrls.has(result.requestedUrl || result.resolvedUrl)
+            ) {
+              checkpoint.markWritten(key);
+            }
+          }
+          return writeResult;
         };
 
         let batchResult = await runRefreshHotelBatch({
@@ -780,20 +799,15 @@ async function refreshExistingCtripHotels(input, context = {}) {
           detailScheduler: createDetailScheduler(edgeEffectiveConcurrency)
         });
 
-        for (const [key, entry] of checkpoint.completed) {
-          if (
-            batchResult.items.some(
-              (item) => item.url === entry.result.resolvedUrl && isRefreshAppliedStatus(item.status)
-            )
-          )
-            checkpoint.markWritten(key);
-        }
-        if (batchResult.status === 'paused') checkpoint.pause();
         const loginRetryUrls = batchResult.items
           .filter((item) => item.retryAfterLogin)
           .map((item) => item.url)
           .filter(Boolean);
-        if (loginRetryUrls.length > 0 && input.confirmLoginRecovery === true) {
+        if (
+          batchResult.status !== 'paused' &&
+          loginRetryUrls.length > 0 &&
+          input.confirmLoginRecovery === true
+        ) {
           emit(
             'edge:login-required',
             `有 ${loginRetryUrls.length} 家宾馆价格被携程隐藏，正在打开浏览器重新确认登录态`,
@@ -839,7 +853,11 @@ async function refreshExistingCtripHotels(input, context = {}) {
             });
           }
 
-          if (!loginPrepResult?.userConfirmed || !loginPrepResult?.pageVerified) {
+          if (
+            !loginPrepResult?.loginConfirmed ||
+            !loginPrepResult.userConfirmed ||
+            !loginPrepResult.pageVerified
+          ) {
             throw new Error('登录尚未确认，未自动重试。');
           }
           edgeSession = await createManagedRefreshEdgeWorkerSession({
@@ -907,24 +925,34 @@ async function refreshExistingCtripHotels(input, context = {}) {
           batchResult = mergeRefreshBatchResults(batchResult, retryBatchResult);
         }
 
+        if (batchResult.status === 'paused') checkpoint.pause();
+        const itemByUrl = new Map(
+          [...resumedItems, ...batchResult.items].map((item) => [item.url, item])
+        );
+        const items = checkpoint.refreshQueries
+          .map(({ url }) => itemByUrl.get(url))
+          .filter(Boolean);
         const {
           updatedHotelCount,
           updatedRoomTypeCount,
           deletedRoomTypeCount,
           skippedHotelCount,
-          items,
           effectiveConcurrency,
           rawWriteResult
         } = batchResult;
 
+        const resumeNote = resumedItems.length
+          ? `沿用之前已提交的 ${resumedItems.length} 家。`
+          : '';
         const message =
-          batchResult.status === 'paused'
-            ? `更新已暂停，已完成 ${updatedHotelCount} 家，待处理 ${totalHotelCount - batchResult.items.length} 家。处理限制后可恢复。`
+          resumeNote +
+          (batchResult.status === 'paused'
+            ? `更新已暂停，已完成 ${updatedHotelCount + resumedItems.length} 家，待处理 ${totalHotelCount - items.length} 家。处理限制后可恢复。`
             : totalHotelCount === 0
               ? '当前没有找到带携程链接的宾馆，未执行更新。'
               : updatedHotelCount === 0 && skippedHotelCount > 0
                 ? `本次没有成功更新的宾馆，已跳过 ${skippedHotelCount} 家。请检查携程登录态或稍后重试。`
-                : `更新完成，本次更新 ${updatedHotelCount} 家宾馆信息，更新 ${updatedRoomTypeCount} 种房型价格，删除 ${deletedRoomTypeCount} 种已下架房型，跳过 ${skippedHotelCount} 家。`;
+                : `更新完成，本次更新 ${updatedHotelCount} 家宾馆信息，更新 ${updatedRoomTypeCount} 种房型价格，删除 ${deletedRoomTypeCount} 种已下架房型，跳过 ${skippedHotelCount} 家。`);
 
         emit('refresh:summary', message, {
           totalHotelCount,
@@ -941,6 +969,7 @@ async function refreshExistingCtripHotels(input, context = {}) {
           status: batchResult.status,
           accessIssue: batchResult.accessIssue,
           resumeTaskId: batchResult.status === 'paused' ? checkpoint.id : '',
+          resumedHotelCount: resumedItems.length,
           performance: metrics.finish({ ...batchResult, batchMode: true }).performance,
           totalHotelCount,
           updatedHotelCount,
@@ -957,7 +986,7 @@ async function refreshExistingCtripHotels(input, context = {}) {
             skippedCount: skippedHotelCount,
             operations: rawWriteResult || [],
             items: items.map((item) => ({
-              skipped: !isRefreshAppliedStatus(item.status),
+              skipped: item.status !== 'resumed' && !isRefreshAppliedStatus(item.status),
               reason: item.skipReason || ''
             }))
           }
@@ -968,15 +997,17 @@ async function refreshExistingCtripHotels(input, context = {}) {
         }
       }
     } catch (error) {
-      if (error.accessIssue)
+      if (error.accessIssue) {
+        checkpoint?.pause();
         return {
           success: false,
           status: 'paused',
           accessIssue: error.accessIssue,
-          resumeTaskId: input.resumeTaskId || '',
+          resumeTaskId: checkpoint?.id || input.resumeTaskId || '',
           error: error.message,
           message: error.message
         };
+      }
       if (isTaskCancelled(error, context.signal)) {
         restoreWriteRollbackSnapshot(rollbackState, context);
       }
@@ -1158,6 +1189,11 @@ async function createManagedRefreshEdgeWorkerSession({
 
 module.exports = {
   mergeRefreshBatchResults,
-  refreshExistingCtripHotels,
+  refreshExistingCtripHotels: (input, context = {}) =>
+    require('../shared-compare-app')
+      .requireSharedCompareAppModule('store-transaction.js')
+      .withStoreTransaction(() => refreshExistingCtripHotels(input, context), {
+        signal: context.signal
+      }),
   runRefreshHotelBatch
 };

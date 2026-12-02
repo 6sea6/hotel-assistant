@@ -39,6 +39,10 @@ function parseStepResult(result) {
 
 function normalizeStepStats(stats = {}) {
   return {
+    viewMoved: Boolean(stats.viewMoved),
+    expansionObservations: Array.isArray(stats.expansionObservations)
+      ? stats.expansionObservations
+      : [],
     clickedCount: Number(stats.clickedCount || 0),
     earlyStopCount: Number(stats.earlyStopCount || 0),
     emptyCloseFastPathCount: Number(stats.emptyCloseFastPathCount || 0),
@@ -123,6 +127,7 @@ function toPerfFields(stats, trackedUrlCountBefore, trackedUrlCountAfter) {
 }
 
 function mergeStepStats(aggregate, stats) {
+  aggregate.expansionObservations.push(...stats.expansionObservations);
   aggregate.clickedCount += stats.clickedCount;
   aggregate.earlyStopCount += stats.earlyStopCount;
   aggregate.emptyCloseFastPathCount += stats.emptyCloseFastPathCount;
@@ -232,7 +237,7 @@ function shouldSkipRemainingSettleAfterRoomApi(stepPhase, options = {}) {
   }
 
   const fastSettleGatePhases = new Set([
-    'edge_settle_close_panels',
+    'edge_settle_prepare',
     'edge_settle_initial_expand',
     'edge_settle_main_scroll',
     'edge_settle_main_scroll_followup',
@@ -254,7 +259,7 @@ function shouldSkipRemainingSettleAfterRoomApi(stepPhase, options = {}) {
     return false;
   }
 
-  if (stepPhase === 'edge_settle_close_panels') {
+  if (stepPhase === 'edge_settle_prepare') {
     return false;
   }
 
@@ -330,11 +335,9 @@ function buildMainScrollStepBody({
         let previousRoomKeywordCount = before.roomKeywordCount;
         let stableRoomSignalRounds = 0;
         for (let index = startIndex; index <= endIndex; index += 1) {
-          const currentMaxScroll = getDocumentHeight();
-          const y = Math.round((currentMaxScroll * index) / steps);
-          window.scrollTo({ top: y, behavior: 'instant' });
+          const roomEndReached = scrollRoomViewport(index === 0);
           scrollCount += 1;
-          await sleep(115);
+          await waitForDomIdle(180, 750);
           const preClickStats = collectStats();
           const roomSignalStableBeforeClick =
             preClickStats.roomKeywordCount >= 4 &&
@@ -362,8 +365,6 @@ function buildMainScrollStepBody({
           roomSectionEndY = clicked.roomSectionEndY || roomSectionEndY;
           if (clicked.clickedCount > 0) {
             await waitForDomIdle(180, 750);
-          } else {
-            await sleep(25);
           }
           const currentStats = collectStats();
           const currentHeight = currentStats.documentHeight;
@@ -384,6 +385,7 @@ function buildMainScrollStepBody({
           previousRoomKeywordCount = currentStats.roomKeywordCount;
           const noNewExpansion = clicked.clickedCount === 0 && clicked.genericClickCount === 0;
           if (
+            roomEndReached &&
             stableHeightRounds >= 1 &&
             stableRoomSignalRounds >= 1 &&
             noNewExpansion &&
@@ -393,6 +395,7 @@ function buildMainScrollStepBody({
             break;
           }
           if (
+            roomEndReached &&
             stableHeightRounds >= 2 &&
             noNewExpansion &&
             index >= Math.max(minStableIndex, Math.floor(steps / 2))
@@ -432,6 +435,7 @@ function getTransientSettleRetryReason(error) {
 }
 
 async function runSettleStep({
+  roomTarget,
   connection,
   sessionId,
   perf,
@@ -454,7 +458,7 @@ async function runSettleStep({
       const result = await evaluateInSession(
         connection,
         sessionId,
-        buildSessionSettleStepExpression(body),
+        buildSessionSettleStepExpression(body, roomTarget),
         {
           timeoutMs:
             Number.isFinite(evaluateTimeoutMs) && evaluateTimeoutMs > 0 ? evaluateTimeoutMs : 6000,
@@ -509,6 +513,7 @@ async function settleRoomListInEdgeSession(connection, sessionId, options = {}) 
   };
   const startedAt = Date.now();
   const aggregate = {
+    expansionObservations: [],
     totalMs: 0,
     clickedCount: 0,
     earlyStopCount: 0,
@@ -587,37 +592,28 @@ async function settleRoomListInEdgeSession(connection, sessionId, options = {}) 
 
   const steps = [
     {
-      phase: 'edge_settle_close_panels',
+      phase: 'edge_settle_prepare',
       body: `
-        const before = collectStats();
-        const clickedCount = closeReviewPanels();
-        let emptyCloseFastPathCount = 0;
-        if (clickedCount > 0) {
-          await waitForDomIdle(180, 700);
-        } else {
-          emptyCloseFastPathCount = 1;
-          await sleep(20);
-        }
-        window.scrollTo({ top: 0, behavior: 'instant' });
-        await sleep(clickedCount > 0 ? 120 : 20);
-        return JSON.stringify(finishStats(before, { clickedCount, emptyCloseFastPathCount, scrollCount: 1 }));
+        window.__ctripPendingExpansion = null;
+        window.__ctripUnconfirmedRoomScopes = new WeakSet();
+        window.__ctripUnconfirmedRoomKeys = new Set();
+        window.__ctripSettleClickedElements = new WeakSet();
+        window.__ctripExpansionActionCount = 0;
+        window.__ctripExpansionObservations = [];
+        return JSON.stringify(finishStats(collectStats()));
       `
     },
     {
       phase: 'edge_settle_initial_expand',
       body: `
         const before = collectStats();
-        window.scrollTo({ top: 0, behavior: 'instant' });
-        await sleep(65);
+        await waitForDomIdle(180, 800);
         const clickStats = clickExpandButtons({ allowGenericFallback: false });
-        let initialExpandFastPathCount = 0;
+        const initialExpandFastPathCount = clickStats.clickedCount === 0 ? 1 : 0;
         if (clickStats.clickedCount > 0) {
           await waitForDomIdle(200, 800);
-        } else {
-          initialExpandFastPathCount = 1;
-          await sleep(30);
         }
-        return JSON.stringify(finishStats(before, { ...clickStats, initialExpandFastPathCount, scrollCount: 1 }));
+        return JSON.stringify(finishStats(before, { ...clickStats, initialExpandFastPathCount }));
       `
     },
     ...mainScrollSteps,
@@ -633,33 +629,34 @@ async function settleRoomListInEdgeSession(connection, sessionId, options = {}) 
       phase: 'edge_settle_bottom_expand',
       body: `
         const before = collectStats();
-        window.scrollTo({ top: document.body.scrollHeight, behavior: 'instant' });
-        await sleep(260);
+        scrollRoomViewport();
+        await waitForDomIdle(220, 1100);
         const clickStats = clickExpandButtons();
         if (clickStats.clickedCount > 0) {
           await waitForDomIdle(320, 1100);
-        } else {
-          await sleep(320);
         }
         return JSON.stringify(finishStats(before, { ...clickStats, scrollCount: 1 }));
       `
     },
     {
-      phase: 'edge_settle_return_top',
+      phase: 'edge_settle_restore_view',
       body: `
         const before = collectStats();
-        window.scrollTo({ top: 0, behavior: 'instant' });
-        await sleep(100);
-        return JSON.stringify(finishStats(before, { scrollCount: 1 }));
+        restoreRoomView();
+        return JSON.stringify(finishStats(before));
       `
     }
   ];
 
+  let mayHaveMovedView = false;
   for (const step of steps) {
     assertNotAborted();
     if (options.beforeSettleStep) await options.beforeSettleStep();
     if (options.isCaptureComplete) aggregate.apiFastPathSettleActive = options.isCaptureComplete();
-    if (aggregate.apiFastPathSettleActive) {
+    if (
+      aggregate.apiFastPathSettleActive &&
+      !(mayHaveMovedView && step.phase === 'edge_settle_restore_view')
+    ) {
       const trackedUrlCount = getTrackedUrlCount();
       const roomTrackedUrlCount =
         typeof options.getRoomTrackedUrlCount === 'function'
@@ -722,6 +719,7 @@ async function settleRoomListInEdgeSession(connection, sessionId, options = {}) 
     }
 
     const stats = await runSettleStep({
+      roomTarget: options.getRoomTarget?.(),
       connection,
       sessionId,
       perf,
@@ -734,6 +732,10 @@ async function settleRoomListInEdgeSession(connection, sessionId, options = {}) 
     });
     aggregate.steps[step.phase] = stats;
     mergeStepStats(aggregate, stats);
+    mayHaveMovedView ||=
+      stats.viewMoved ||
+      (stats.scrollCount > 0 &&
+        (step.phase.includes('scroll') || step.phase === 'edge_settle_bottom_expand'));
     if (typeof options.onSettleStepComplete === 'function') {
       options.onSettleStepComplete(step.phase, stats);
     }

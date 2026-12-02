@@ -39,6 +39,7 @@ function buildObservedRoomSummaries(scraped = {}) {
     .map((room) => ({
       room_type: String(room.standard_title || room.title || '').trim(),
       original_room_type: String(room.original_title || room.title || '').trim(),
+      sale_plan: room.sale_plan || null,
       price_visible: room.price !== null && room.price !== undefined && !room.price_locked
     }))
     .filter((room) => room.room_type || room.original_room_type);
@@ -268,6 +269,8 @@ class SingleDetailRunner {
             roomType: roomRecord.room_type,
             originalRoomType: roomRecord.original_room_type,
             dailyPrice: roomRecord.daily_price,
+            displayPrice: roomRecord.price_details?.current ?? null,
+            priceBasis: roomRecord.price_details?.basis || '',
             totalPrice: roomRecord.total_price,
             occupancy: sourceRoom.occupancy ?? null,
             cancelPolicy: roomRecord.cancel_policy || '',
@@ -426,6 +429,12 @@ class SingleDetailRunner {
           : [],
       totalPrice:
         loginRequired || !eligibleRoomRecords[0] ? null : eligibleRoomRecords[0].total_price,
+      dailyPrice:
+        loginRequired || !eligibleRoomRecords[0] ? null : eligibleRoomRecords[0].daily_price,
+      displayPrice:
+        loginRequired || !eligibleRoomRecords[0]
+          ? null
+          : (eligibleRoomRecords[0].price_details?.current ?? null),
       ctripScore: hotelRecord.ctrip_score,
       distance: hotelRecord.distance,
       subwayDistance: hotelRecord.subway_distance,

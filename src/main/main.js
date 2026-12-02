@@ -62,6 +62,10 @@ if (!gotSingleInstanceLock) {
     .then(bootstrapApp)
     .catch((error) => {
       console.error('[main] 应用初始化失败:', error);
+      require('electron').dialog.showErrorBox(
+        '应用未能启动',
+        `无法安全打开数据，程序没有覆盖原文件。请检查数据文件和 .bak 备份。\n${error.message}`
+      );
       app.quit();
     });
 }

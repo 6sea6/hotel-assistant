@@ -20,6 +20,11 @@ const COMPARE_APP_HOTEL_ALLOWED_KEYS = new Set([
   'website',
   'total_price',
   'daily_price',
+  'price_details',
+  'sale_plan',
+  'match_details',
+  'query_context',
+  'dom_verification',
   'check_in_date',
   'check_out_date',
   'days',
@@ -120,11 +125,22 @@ function findExistingHotelIndex(hotels, hotelRecord) {
     const sameOriginalRoomType =
       normalizeText(item.original_room_type || item.room_type) ===
       normalizeText(hotelRecord.original_room_type || hotelRecord.room_type);
+    const samePlan =
+      !item.sale_plan ||
+      !hotelRecord.sale_plan ||
+      (JSON.stringify(item.sale_plan) === JSON.stringify(hotelRecord.sale_plan) &&
+        JSON.stringify(item.match_details) === JSON.stringify(hotelRecord.match_details) &&
+        JSON.stringify(item.price_details?.conditions || []) ===
+          JSON.stringify(hotelRecord.price_details?.conditions || []) &&
+        (item.price_details?.basis || '') === (hotelRecord.price_details?.basis || '') &&
+        (item.price_details?.currency || '') === (hotelRecord.price_details?.currency || '') &&
+        Number(item.room_count) === Number(hotelRecord.room_count));
 
     return (
       (sameWebsite || (sameName && sameDates && sameTemplate)) &&
       sameRoomType &&
-      sameOriginalRoomType
+      sameOriginalRoomType &&
+      samePlan
     );
   });
 }

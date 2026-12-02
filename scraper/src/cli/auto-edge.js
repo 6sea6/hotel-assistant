@@ -178,10 +178,15 @@ async function runInteractiveEdgeLoginPrep(options = {}) {
   const port = Number(options.port || 9222);
   const url = options.url || 'https://hotels.ctrip.com/';
 
+  const accessController = getCtripAccessController(userDataDir);
+  if (accessController.rateLimitUntil > Date.now()) {
+    console.error('[auto-edge] 正在等待携程限流期限，到期后将打开登录确认窗口。');
+  }
+  await accessController.waitForInteractiveVisit(options.signal);
   fs.mkdirSync(userDataDir, { recursive: true });
 
   console.error(
-    `[auto-edge] 未检测到可复用的登录资料，已打开一次可见 ${browserName} 窗口。请登录并确认房价，点击页面右下角的恢复采集按钮。若按钮无法确认，请手动刷新酒店页；关闭窗口不会恢复采集。`
+    `[auto-edge] 正在打开 ${browserName} 登录确认窗口。请在目标酒店页看到具体房价后点击右下角的恢复采集按钮。若未能确认，请手动刷新酒店页。直接关闭窗口会保持暂停。`
   );
 
   const abort = new AbortController();
@@ -208,15 +213,15 @@ async function runInteractiveEdgeLoginPrep(options = {}) {
   });
   try {
     confirmation =
-      (await Promise.race([closed, monitorLoginConfirmation(port, abort.signal)])) || confirmation;
+      (await Promise.race([closed, monitorLoginConfirmation(port, abort.signal, url)])) ||
+      confirmation;
     if (confirmation.loginConfirmed) {
-      getCtripAccessController(userDataDir).confirmRecovery(confirmation);
-      closeAutoEdge({ pid: child.pid, port, userDataDir, browserExecutable: edgeExecutable });
+      confirmation.loginConfirmed = accessController.confirmRecovery(confirmation);
     }
   } finally {
     abort.abort();
     options.signal?.removeEventListener('abort', cancel);
-    if (options.signal?.aborted)
+    if (confirmation.userConfirmed || options.signal?.aborted)
       closeAutoEdge({ pid: child.pid, port, userDataDir, browserExecutable: edgeExecutable });
   }
   const loginConfirmed = confirmation.loginConfirmed;

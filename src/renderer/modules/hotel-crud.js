@@ -342,6 +342,7 @@ export function editHotel(id) {
   setElementValue('hotelWebsite', hotel.website || '');
   setElementValue('totalPrice', hotel.total_price || '');
   setElementValue('dailyPrice', hotel.daily_price || '');
+  state.lastEditedPriceField = null;
   setElementValue('checkInDate', hotel.check_in_date || '');
   setElementValue('checkOutDate', hotel.check_out_date || '');
   setElementValue('days', hotel.days || '');
@@ -537,6 +538,14 @@ export async function saveHotel() {
     normalizedId === null
       ? null
       : state.hotels.find((item) => idsEqual(item.id, normalizedId)) || null;
+  if (
+    previousHotel?.price_details?.basis === 'display_unknown' &&
+    state.lastEditedPriceField === 'daily' &&
+    Number(hotel.daily_price) > 0
+  ) {
+    // A manually entered nightly rate replaces the collected quote and its price evidence.
+    hotel.price_details = null;
+  }
   const optimisticHotel = attachDerivedFieldsToHotel(
     /** @type {NormalizedHotelRecord} */ ({
       ...(previousHotel || {}),

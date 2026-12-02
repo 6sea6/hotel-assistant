@@ -47,7 +47,11 @@ import {
   renderAiTemplateOptions,
   setupAiTemplatePicker
 } from './ai-template-picker.js';
-import { createRafRenderScheduler, isSoftCtripLoginPromptEvent } from './ai-task-events.js';
+import {
+  createRafRenderScheduler,
+  isRecord,
+  isSoftCtripLoginPromptEvent
+} from './ai-task-events.js';
 
 export {
   handleAiTaskInputChange,
@@ -75,7 +79,8 @@ let queueStartCheckInProgress = false;
 /** @type {null|(() => void)} */
 let disposeAiTaskEventListener = null;
 const activeLoginNotifications = new Map();
-const CTRIP_LOGIN_NOTIFICATION_MESSAGE = '需要登录携程，请在弹出的采集浏览器中完成登录后关闭窗口';
+const CTRIP_LOGIN_NOTIFICATION_MESSAGE =
+  '请在采集浏览器中完成登录或验证，确认酒店房价可见后点击“恢复采集”。';
 
 function setPageVisible(id, visible) {
   const el = $(id);
@@ -898,8 +903,10 @@ export function retryAiQueueTask(taskId) {
     }
   );
   if (sourceTask.status === 'paused') {
-    task.resumeTaskId = String(sourceTask.console?.collectResult?.resumeTaskId || '');
-    task.confirmLoginRecovery = true;
+    const paused = sourceTask.console?.collectResult;
+    task.resumeTaskId = String(paused?.resumeTaskId || '');
+    task.confirmLoginRecovery =
+      !isRecord(paused?.accessIssue) || paused.accessIssue.requiresUserAction !== false;
   }
   pushAiTaskQueueItem(task);
   setAiSelectedQueueTaskId(task.id || '');

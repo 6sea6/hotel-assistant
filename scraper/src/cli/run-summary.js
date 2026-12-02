@@ -74,6 +74,7 @@ function buildPageSnapshotSummary(pageSnapshot) {
     capture_method: pageSnapshot.capture_method || '',
     wait_reason: pageSnapshot.wait_reason || '',
     capture_complete: pageSnapshot.capture_complete,
+    review_required: Boolean(pageSnapshot.review_required),
     collected_at: pageSnapshot.collected_at || '',
     capture_strategy: pageSnapshot.capture_strategy || '',
     html_edge_parallel_used: Boolean(pageSnapshot.html_edge_parallel_used),
@@ -110,6 +111,12 @@ function buildRunSummary(payload) {
       hotelName: payload.hotelName || '',
       eligibleCount: payload.eligibleCount || 0,
       totalPrice: pickFirst(payload.totalPrice, null),
+      dailyPrice: pickFirst(payload.dailyPrice, getFirstEligibleHotel(payload).daily_price, null),
+      displayPrice: pickFirst(
+        payload.displayPrice,
+        getFirstEligibleHotel(payload).price_details?.current,
+        null
+      ),
       batchMode: Boolean(payload.batchMode),
       emptyListResult: Boolean(payload.emptyListResult),
       emptyReason: payload.emptyReason || '',
@@ -160,6 +167,13 @@ function buildRunSummary(payload) {
     eligibleHotels: Array.isArray(payload.eligibleHotels) ? payload.eligibleHotels.slice(0, 3) : [],
     roomType: payload.roomType || '',
     roomOccupancy: payload.roomOccupancy ?? null,
+    dailyPrice: pickFirst(payload.dailyPrice, firstRoom.dailyPrice, firstHotel.daily_price, null),
+    displayPrice: pickFirst(
+      payload.displayPrice,
+      firstRoom.displayPrice,
+      firstHotel.price_details?.current,
+      null
+    ),
     totalPrice: pickFirst(
       payload.totalPrice,
       firstRoom.totalPrice,

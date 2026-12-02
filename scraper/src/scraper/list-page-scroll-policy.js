@@ -74,8 +74,7 @@ function buildListPageScrollExpression(options = {}) {
               return 0;
             }
           };
-          const collectCandidateHtml = () => {
-            const selector = [
+          const candidateSelector = [
               'a[href*="/hotels/"]',
               'a[href*="/hotel"]',
               'a[href*="hotelId="]',
@@ -89,7 +88,8 @@ function buildListPageScrollExpression(options = {}) {
               '[data-exposure*="Hotel"]',
               '[data-ubt-key*="hotel"]',
               '[data-ubt-key*="Hotel"]'
-            ].join(',');
+          ].join(',');
+          const collectCandidateHtml = () => {
             const fragments = [];
             const seen = new Set();
             let totalBytes = 0;
@@ -121,7 +121,7 @@ function buildListPageScrollExpression(options = {}) {
               const text = String(element.innerText || element.textContent || '').slice(0, 1200);
               return /hotelId|hotelid|masterHotelId|masterhotelid|offline-hotel|\\/hotels\\/|酒店|宾馆|评分|点评|¥|￥/i.test(attrText + ' ' + text);
             };
-            for (const element of Array.from(document.querySelectorAll(selector)).slice(0, 500)) {
+            for (const element of Array.from(document.querySelectorAll(candidateSelector)).slice(0, 500)) {
               if (isOverBudget()) break;
               let candidate = element;
               let best = hotelLike(candidate) ? candidate : null;
@@ -244,26 +244,11 @@ function buildListPageScrollExpression(options = {}) {
             return Number.isFinite(score) && score > 0 && score <= 5 ? score : null;
           };
           const collectCandidateData = () => {
-            const selector = [
-              'a[href*="/hotels/"]',
-              'a[href*="/hotel"]',
-              'a[href*="hotelId="]',
-              '[data-hotelid]',
-              '[data-hotel-id]',
-              '[data-masterhotelid]',
-              '[data-master-hotel-id]',
-              '[data-offline-hotelid]',
-              '[data-offline-hotelId]',
-              '[data-exposure*="hotel"]',
-              '[data-exposure*="Hotel"]',
-              '[data-ubt-key*="hotel"]',
-              '[data-ubt-key*="Hotel"]'
-            ].join(',');
             const output = [];
             const seenIds = new Set();
             const startedAt = Date.now();
             const isOverBudget = () => Date.now() - startedAt > 900;
-            for (const element of Array.from(document.querySelectorAll(selector)).slice(0, 700)) {
+            for (const element of Array.from(document.querySelectorAll(candidateSelector)).slice(0, 700)) {
               if (isOverBudget()) break;
               let hotelId = readHotelIdFromElement(element);
               let root = element;
@@ -283,13 +268,9 @@ function buildListPageScrollExpression(options = {}) {
                 continue;
               }
               seenIds.add(hotelId);
-              const href =
-                (element.getAttribute && element.getAttribute('href')) ||
-                (root && root.querySelector && root.querySelector('a[href]') && root.querySelector('a[href]').getAttribute('href')) ||
-                '';
-              const detailUrl = /hotel/i.test(href)
-                ? href
-                : 'https://hotels.ctrip.com/hotels/detail/?hotelId=' + hotelId;
+              const links = [element, element.closest?.('a[href]'), ...Array.from(root?.querySelectorAll?.('a[href]') || [])];
+              const detailUrl = links.map((link) => link?.getAttribute?.('href'))
+                .find((href) => readHotelIdFromText(href) === hotelId);
               const text = String((root && (root.innerText || root.textContent)) || '').replace(/\\s+/g, ' ').trim();
               output.push({
                 hotelId,
@@ -309,76 +290,47 @@ function buildListPageScrollExpression(options = {}) {
             const json = JSON.stringify({ hotelList: candidates }).replace(/<\\/script/gi, '<\\\\/script');
             return '<script type="application/json" data-source="edge-dom-candidates">' + json + '</script>';
           };
-          const isVisible = (element) => {
-            if (!element || element === document.body || element === document.documentElement) {
-              return true;
-            }
-            const rect = element.getBoundingClientRect();
-            if (!rect || rect.width < 120 || rect.height < 120) {
-              return false;
-            }
-            const style = window.getComputedStyle(element);
-            return style.visibility !== 'hidden' && style.display !== 'none' && Number(style.opacity || 1) > 0;
-          };
-          const collectScrollableContainers = () => {
-            const selector = [
-              'main',
-              '[role="main"]',
-              '[class*="list"]',
-              '[class*="List"]',
-              '[class*="hotel"]',
-              '[class*="Hotel"]',
-              '[class*="search"]',
-              '[class*="Search"]',
-              '[class*="content"]',
-              '[class*="Content"]',
-              'section',
-              'div'
-            ].join(',');
-            const scored = [];
-            const seen = new Set();
-            for (const element of Array.from(document.querySelectorAll(selector))) {
-              if (seen.has(element) || !isVisible(element)) {
-                continue;
+          const findScrollContainer = () => {
+            const page = document.scrollingElement || document.documentElement;
+            const counts = new Map();
+            for (const card of Array.from(document.querySelectorAll(candidateSelector)).slice(0, 500)) {
+              if (!card.getClientRects().length) continue;
+              let parent = card.parentElement;
+              while (parent && parent !== document.body && parent !== document.documentElement) {
+                if (parent.clientHeight > 0 && parent.scrollHeight > parent.clientHeight &&
+                    /^(auto|scroll|overlay)$/.test(window.getComputedStyle(parent).overflowY)) break;
+                parent = parent.parentElement;
               }
-              seen.add(element);
-              const clientHeight = element.clientHeight || 0;
-              const scrollHeight = element.scrollHeight || 0;
-              if (scrollHeight <= clientHeight + 80) {
-                continue;
-              }
-              const rect = element.getBoundingClientRect();
-              const text = element.innerText || '';
-              const keywordBonus = /(酒店|宾馆|评分|点评|价格|携程)/.test(text) ? 100000 : 0;
-              const classBonus = /(list|hotel|search|content|result)/i.test(element.className || '') ? 50000 : 0;
-              scored.push({
-                element,
-                score: keywordBonus + classBonus + scrollHeight + rect.height
-              });
+              const owner = !parent || parent === document.body || parent === document.documentElement ? page : parent;
+              counts.set(owner, (counts.get(owner) || 0) + 1);
             }
-            return scored
-              .sort((left, right) => right.score - left.score)
-              .slice(0, 8)
-              .map((item) => item.element);
+            let container = page;
+            let best = 0;
+            for (const [owner, count] of counts) {
+              if (count > best) {
+                container = owner;
+                best = count;
+              }
+            }
+            return { container, count: counts.size };
           };
           const height = getHeight();
           const scrollYBefore = window.scrollY || window.pageYOffset || 0;
           const bodyScrollTopBefore = document.body ? document.body.scrollTop || 0 : 0;
           const documentScrollTopBefore = document.documentElement ? document.documentElement.scrollTop || 0 : 0;
           const bodyTextLength = getBodyText().length;
-          const containers = [
-            document.body,
-            document.documentElement,
-            ...collectScrollableContainers()
-          ].filter(Boolean);
           let scrollActions = 0;
-          const container = collectScrollableContainers()[0] || document.scrollingElement || document.documentElement;
-          if (container) {
-            const before = container.scrollTop || 0;
-            container.scrollTop = Math.min(before + Math.max(container.clientHeight * 0.85, 700), container.scrollHeight);
-            scrollActions = container.scrollTop !== before ? 1 : 0;
+          let scrollContainerCount = 0;
+          if (${options.scroll === true}) {
+            const { container, count } = findScrollContainer();
+            scrollContainerCount = count;
+            if (container) {
+              const before = container.scrollTop || 0;
+              container.scrollTop = Math.min(before + Math.max(1, container.clientHeight * 0.85), container.scrollHeight);
+              scrollActions = container.scrollTop !== before ? 1 : 0;
+            }
+            if (scrollActions) await sleep(250);
           }
-          await sleep(250);
           const nextHeight = getHeight();
           const nextCount = getCandidateCount();
           const candidateData = collectCandidateData();
@@ -393,7 +345,7 @@ function buildListPageScrollExpression(options = {}) {
             candidateHtml,
             candidateDataCount: candidateData.length,
             fullHtmlIncluded: ${options.includeFullEdgeHtml === true ? 'true' : 'false'},
-            scrollContainerCount: containers.length,
+            scrollContainerCount,
             scrollActions,
             documentHeightBefore: height,
             documentHeightAfter: nextHeight,

@@ -187,7 +187,7 @@ export function getReadableEventTitle(event = {}, taskKind = 'collect') {
     return isRefresh ? '正在准备浏览器登录态' : event.message || '需要登录携程后继续采集';
   if (type === 'edge:login-window') return event.message || '已打开浏览器登录窗口，等待你完成登录';
   if (type === 'edge:login-done')
-    return isRefresh ? '浏览器登录态已准备完成' : event.message || '携程登录窗口已关闭，继续采集';
+    return isRefresh ? '浏览器登录态已准备完成' : event.message || '携程登录状态已确认，继续采集';
   if (type === 'edge:login-unconfirmed')
     return event.message || '携程登录窗口已关闭，但尚未确认登录态';
   if (type === 'scrape:retry') return event.message || '正在使用新的携程登录态重新采集酒店页面';
