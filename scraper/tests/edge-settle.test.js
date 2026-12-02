@@ -1001,7 +1001,8 @@ test('initial expand scans explicit controls and waits again only after a click'
       return vm.runInNewContext(`(async () => { ${body} })()`, {
         collectStats: () => ({}),
         finishStats: (_before, stats) => stats,
-        waitForDomIdle: () => {
+        waitForDomIdle: (_idle, _timeout, options) => {
+          assert.equal(options?.requireRoomContent === true, waits === 0);
           waits++;
         },
         clickExpandButtons: (options) => {

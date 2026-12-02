@@ -6,26 +6,48 @@ const { mergeRoomCandidates, selectMatchingRooms } = require('../src/scraper/roo
 const { verifySalePlanRows } = require('../src/scraper/edge-capture-modules/edge-dom-extract');
 const { buildEligibleRoomRecords } = require('../src/hotel-record');
 
+test('a mixed-bed room cannot qualify from conflicting sale limits or a denied three-person label', () => {
+  const { readRoomOccupancy } = require('../src/scraper/structured-extractor');
+  const { threePersonPlanStatus } = require('../src/scraper/room-logic');
+  for (const [sale, sub, expected] of [
+    [{ guestCount: 3 }, { guestCount: 2 }, 'unresolved'],
+    [{ tagInfoList: [{ tagTitle: '不支持3人入住' }] }, {}, 'excluded'],
+    [{ tagInfoList: [{ tagTitle: '仅支持3人入住，不支持2人入住' }] }, {}, 'eligible']
+  ]) {
+    const room = {
+      three_person_bedding: 'supported',
+      ...readRoomOccupancy(sale, sub, { capacity: 3 }, '精品双床房', '')
+    };
+    assert.equal(threePersonPlanStatus(room), expected);
+  }
+});
+
 test('visible occupancy and prices belong to the sale row and conflicting guest labels require review', () => {
   const { runInNewContext } = require('node:vm');
   const {
     buildSalePlanVerificationExpression
   } = require('../src/scraper/edge-capture-modules/dom-extract-browser-script');
   const element = { getBoundingClientRect: () => ({ width: 20, height: 20 }), closest: () => null };
-  const row = (key, text, labels, ownLabel = '') => ({
+  const row = (key, text, labels, ownLabel = '', adultIcons = 0) => ({
     ...element,
     innerText: text,
     getAttribute: (name) => (name === 'data-saleroom-key' ? key : ownLabel),
     querySelectorAll: (selector) =>
       selector === '[aria-label]'
         ? labels.map((label) => ({ ...element, getAttribute: () => label }))
-        : []
+        : selector === '[class~="ic-adult"]'
+          ? Array(adultIcons).fill(element)
+          : []
   });
   const rows = [
     row('1', '最多 3 位\n2份早餐', ['Current price ¥485']),
     row('2', '无早餐\n仅剩1间', ['Current price ¥358', '最多3位']),
     row('3', '最多3份早餐\n仅剩2间', ['Current price ¥251']),
-    row('4', '3人入住', ['Current price ¥397'], '最多2位')
+    row('4', '3人入住', ['Current price ¥397'], '最多2位'),
+    row('6', '仅支持2人入住，不支持3人入住', ['Current price ¥358']),
+    row('7', '不支持3人入住', ['Current price ¥358']),
+    row('8', '不支持3人入住', ['Current price ¥358'], '', 3),
+    row('9', '不支持3人入住', ['Current price ¥358', '3人入住'])
   ];
   rows.unshift({
     ...row('5', '最多2位\n最多3位', ['Current price ¥358']),
@@ -41,17 +63,28 @@ test('visible occupancy and prices belong to the sale row and conflicting guest 
   });
   assert.deepEqual(
     Array.from(payload.saleRows, (r) => r.occupancy),
-    [3, 3, null, null]
+    [3, 3, null, null, 2, null, null, null]
   );
   assert.deepEqual(
     Array.from(payload.saleRows, (r) => r.current),
-    [485, 358, 251, 397]
+    [485, 358, 251, 397, 358, 358, 358, 358]
   );
   const room = { price: 397, occupancy: 3, sale_plan: { saleRoomId: '4' } };
   verifySalePlanRows([room], payload);
   assert.equal(room.dom_verification.status, 'conflict');
   assert.ok(room.dom_verification.conflicts.includes('occupancy_labels'));
   assert.deepEqual(Array.from(room.dom_verification.evidence.occupancyClaims).sort(), [2, 3]);
+  for (const key of ['7', '8', '9']) {
+    const denied = {
+      price: 358,
+      occupancy: 3,
+      occupancy_source: 'sale',
+      sale_plan: { saleRoomId: key }
+    };
+    verifySalePlanRows([denied], payload);
+    assert.ok(denied.dom_verification.conflicts.includes('occupancy_denied'));
+    if (key !== '7') assert.ok(denied.dom_verification.conflicts.includes('occupancy_labels'));
+  }
 });
 
 test('logged-in offline sample retains four whole plans, price basis and query context', () => {
@@ -66,7 +99,10 @@ test('logged-in offline sample retains four whole plans, price basis and query c
   const payload = {
     roomList: [],
     compensatedRooms: { roomList: [] },
-    physicRoomMap: { 10: { id: 10, name: '云居家庭房' }, 20: { id: 20, name: '云舒大床房' } },
+    physicRoomMap: {
+      10: { id: 10, name: '云居家庭房', bedInfo: { title: '1张1.5米双人床及1张1.2米单人床' } },
+      20: { id: 20, name: '云舒大床房' }
+    },
     saleRoomMap: {}
   };
   const visibleRows = sample.rows.map((row) => {

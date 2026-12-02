@@ -43,6 +43,10 @@ function rawCaptureKey(url, template, epoch = 0) {
   return captureKey(url, queryTemplate, epoch);
 }
 
+function detailCheckpointKey(url, template, matchingOptions) {
+  return captureKey(url, { ...template, ctrip_url: url }, 0, matchingOptions);
+}
+
 function isRawCaptureComplete(value) {
   const snapshot = value?.page_snapshot;
   return Boolean(
@@ -108,4 +112,10 @@ class TaskCaptureCache {
   }
 }
 
-module.exports = { TaskCaptureCache, captureKey, rawCaptureKey, isRawCaptureComplete };
+module.exports = {
+  TaskCaptureCache,
+  captureKey,
+  detailCheckpointKey,
+  rawCaptureKey,
+  isRawCaptureComplete
+};

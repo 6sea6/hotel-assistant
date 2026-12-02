@@ -22,6 +22,7 @@ function createTaskMetrics(controller, cache, startedAt = Date.now()) {
   let firstResultAt = null;
   let manualWaitMs = 0;
   let pausedMs = 0;
+  let unmeasuredMs = 0;
   let checkpointPauseInterval = null;
   const failures = {};
   return {
@@ -29,7 +30,9 @@ function createTaskMetrics(controller, cache, startedAt = Date.now()) {
       if (!checkpoint.enabled) return;
       start = checkpoint.startedAt;
       pausedMs = checkpoint.pausedDurationMs;
-      checkpointPauseInterval = [checkpoint.previousPausedAt, checkpoint.resumedAt];
+      unmeasuredMs = checkpoint.unmeasuredDurationMs || 0;
+      if (Number.isFinite(checkpoint.previousPausedAt))
+        checkpointPauseInterval = [checkpoint.previousPausedAt, checkpoint.resumedAt];
       const times = [...checkpoint.completed.values()]
         .map((item) => Date.parse(item.result.collectedAt))
         .filter(Number.isFinite);
@@ -76,7 +79,11 @@ function createTaskMetrics(controller, cache, startedAt = Date.now()) {
           totalMs,
           startedAtMs: start,
           measuredAtMs: Date.now(),
-          activeMs: Math.max(0, totalMs - manualWaitMs - pausedMs - (access.cooldownMs || 0)),
+          activeMs: Math.max(
+            0,
+            totalMs - unmeasuredMs - manualWaitMs - pausedMs - (access.cooldownMs || 0)
+          ),
+          unmeasuredMs,
           manualWaitMs,
           pausedMs,
           checkpointPauseInterval,

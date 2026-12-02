@@ -128,13 +128,81 @@ function afterStoreCommit(callback) {
   transaction.afterCommit.push(callback);
 }
 
+// Keep the acknowledgement beside the price change until the external checkpoint is durable.
+// This protects user edits and deletions made between a commit and a process restart.
+function afterCheckpointCommit(filePath, token, digest, markProgress, pruneArchived) {
+  const transaction = transactions.getStore();
+  const key = filePath && path.resolve(filePath);
+  const entry = key && transaction?.files.get(key);
+  if (key && transaction?.files.size && !entry) throw conflict();
+  if (!entry) return afterStoreCommit(markProgress);
+  if (transaction.closed) throw new Error('采集写入事务已结束');
+  entry.receipts ||= new Map();
+  entry.pruneArchived ||= pruneArchived;
+  entry.receipts.set(token, digest);
+  entry.dirty = true;
+  afterStoreCommit(() => {
+    if (markProgress() !== false) queueReceiptCleanup(key, [[token, digest]]);
+  });
+}
+
+function readCheckpointReceipts(filePath) {
+  return filePath ? readStoreFile(filePath).pendingCheckpointReceipts || {} : {};
+}
+
+function removeAcknowledgedReceipts(filePath, entries) {
+  const current = readStoreFile(filePath);
+  const receipts = current.pendingCheckpointReceipts;
+  if (!receipts) return;
+  let changed = false;
+  for (const [token, digest] of entries) {
+    if (receipts[token] !== digest) continue;
+    delete receipts[token];
+    changed = true;
+  }
+  if (!changed) return;
+  if (!Object.keys(receipts).length) delete current.pendingCheckpointReceipts;
+  // Receipt cleanup changes no user data and must preserve the pre-commit backup.
+  writeJsonAtomic(filePath, current, { backup: false });
+}
+
+function cleanupCheckpointReceipts(filePath, entries) {
+  try {
+    removeAcknowledgedReceipts(filePath, entries);
+  } catch (error) {
+    console.warn('任务进度已保存，提交回执将在下次恢复时清理：', error.message);
+  }
+}
+
+function queueReceiptCleanup(filePath, entries) {
+  if (!entries.length) return;
+  const transaction = transactions.getStore();
+  if (!transaction) return cleanupCheckpointReceipts(filePath, entries);
+  const key = path.resolve(filePath);
+  if (!transaction.receiptCleanup.has(key)) transaction.receiptCleanup.set(key, new Map());
+  const pending = transaction.receiptCleanup.get(key);
+  for (const [token, digest] of entries) pending.set(token, digest);
+}
+
 function isStoreTransactionActive() {
   return Boolean(transactions.getStore() && !transactions.getStore().closed);
 }
 
+function afterStoreTransaction(callback) {
+  const transaction = transactions.getStore();
+  if (!transaction || transaction.closed) return callback();
+  transaction.onEnd.push(callback);
+}
+
 async function withStoreTransaction(operation, options = {}) {
   if (isStoreTransactionActive()) return operation();
-  const transaction = { files: new Map(), afterCommit: [], closed: false };
+  const transaction = {
+    files: new Map(),
+    receiptCleanup: new Map(),
+    afterCommit: [],
+    onEnd: [],
+    closed: false
+  };
   return transactions.run(transaction, async () => {
     try {
       const result = await operation();
@@ -163,6 +231,14 @@ async function withStoreTransaction(operation, options = {}) {
           entry.next,
           readStoreFile(filePath, entry.base)
         );
+        if (entry.receipts?.size) {
+          if (merged.pendingCheckpointReceipts)
+            entry.pruneArchived?.(merged.pendingCheckpointReceipts);
+          merged.pendingCheckpointReceipts = {
+            ...merged.pendingCheckpointReceipts,
+            ...Object.fromEntries(entry.receipts)
+          };
+        }
         writeJsonAtomic(filePath, merged);
         options.onCommitted?.(filePath);
       }
@@ -175,11 +251,14 @@ async function withStoreTransaction(operation, options = {}) {
           console.warn('数据已保存，但任务进度标记更新失败；恢复时将重新核验：', error.message);
         }
       }
+      for (const [filePath, entries] of transaction.receiptCleanup)
+        cleanupCheckpointReceipts(filePath, entries);
       return result;
     } finally {
       transaction.closed = true;
       transaction.files.clear();
       transaction.afterCommit.length = 0;
+      for (const callback of transaction.onEnd) callback();
     }
   });
 }
@@ -190,5 +269,9 @@ module.exports = {
   mergeStoreChanges,
   withStoreTransaction,
   isStoreTransactionActive,
-  afterStoreCommit
+  afterStoreCommit,
+  afterCheckpointCommit,
+  readCheckpointReceipts,
+  queueReceiptCleanup,
+  afterStoreTransaction
 };

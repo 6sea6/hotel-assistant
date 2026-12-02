@@ -169,10 +169,11 @@ function assertSafeWriteResult(result) {
       (hotel) =>
         hotel.match_details?.status === 'partial' ||
         hotel.dom_verification?.evidence?.matchStatus === 'partial' ||
+        hotel.dom_verification?.requires_occupancy_review ||
         hotel.dom_verification?.status === 'conflict'
     )
   ) {
-    return { ok: false, reason: '售卖方案含部分匹配或证据冲突，保留已有数据。' };
+    return { ok: false, reason: '售卖方案部分匹配、证据冲突或人数待核对，保留已有数据。' };
   }
   if (
     result?.accessIssue ||

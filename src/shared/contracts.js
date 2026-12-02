@@ -392,6 +392,7 @@
  *
  * @typedef {object} AiTaskQueueItem
  * @property {string} [resumeTaskId]
+ * @property {string} [checkpointFolder]
  * @property {boolean} [confirmLoginRecovery]
  * @property {string} [id]
  * @property {string} [displayIndex]

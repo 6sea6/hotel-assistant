@@ -608,7 +608,8 @@ async function refreshExistingCtripHotels(input, context = {}) {
         path.join(workDir, 'output', 'task-progress'),
         input.resumeTaskId || context.taskId || `refresh-${Date.now()}`,
         { kind: 'refresh', settings: compareAppSettings, queries },
-        Boolean(input.resumeTaskId)
+        Boolean(input.resumeTaskId),
+        { storeIdentity: bridge.getCompareAppStorePath?.(), attemptStartedAtMs: desktopStartedAt }
       );
       const { pendingUrls: hotelUrls, committedResults } = checkpoint.getRefreshWork(queries);
       const resumedItems = committedResults.map((result) =>

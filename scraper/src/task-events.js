@@ -39,14 +39,17 @@ function buildBatchItemEventDetails({ index, total, taskId, hotelInput = {}, det
   };
 }
 
-function emitBatchItemStart(emit, { index, total, taskId, hotelInput }) {
-  emit('batch:item-start', `正在采集第 ${index}/${total} 家酒店`, {
-    ...buildBatchItemEventDetails({ index, total, taskId, hotelInput })
+function emitBatchItemStart(emit, { index, total, taskId, hotelInput, restored = false }) {
+  const action = restored ? '正在从断点恢复' : '正在采集';
+  emit('batch:item-start', `${action}第 ${index}/${total} 家酒店`, {
+    ...buildBatchItemEventDetails({ index, total, taskId, hotelInput }),
+    ...(restored && { restoredFromCheckpoint: true })
   });
 }
 
 function emitBatchItemDone(emit, { index, total, taskId, hotelInput, childResult = {} }) {
-  emit('batch:item-done', `第 ${index} 家酒店采集完成`, {
+  const status = childResult.restoredFromCheckpoint ? '已从断点恢复' : '采集完成';
+  emit('batch:item-done', `第 ${index} 家酒店${status}`, {
     ...buildBatchItemEventDetails({
       index,
       total,

@@ -1,4 +1,8 @@
-const { doesRoomTypeStrictlyMatch, normalizeRoomCandidate } = require('../room-logic');
+const {
+  doesRoomTypeStrictlyMatch,
+  normalizeRoomCandidate,
+  reconcileCardBedding
+} = require('../room-logic');
 
 // Keep the page's advertised minimum even if expanding replaces the button before
 // the new rows arrive. The map belongs to one navigation.
@@ -16,8 +20,17 @@ function observeRoomCards(observed, snapshot) {
   }
 }
 
-function compareVisiblePlans(observed, snapshot, rooms, template, incompleteNames = []) {
+function compareVisiblePlans(
+  observed,
+  snapshot,
+  rooms,
+  template,
+  incompleteNames = [],
+  matchingOptions = {}
+) {
   const coveredNames = [];
+  const skippedNames = [];
+  const possibleNames = [];
   if (snapshot?.scope !== 'main_room_list' || snapshot.ambiguous || !observed.size) {
     const partialOnly = snapshot?.partialOnly === true && !snapshot.ambiguous && !observed.size;
     const onlyPartialRates = rooms.every(
@@ -29,14 +42,24 @@ function compareVisiblePlans(observed, snapshot, rooms, template, incompleteName
       allCovered: partialOnly && onlyPartialRates,
       targetCovered: partialOnly,
       sawTarget: false,
-      coveredNames
+      coveredNames,
+      skippedNames,
+      possibleNames
     };
   }
   const byName = new Map();
   const targetNames = new Set();
+  const normalRooms = new Map();
   for (const room of rooms) {
     const name = room.original_title || room.title;
     if (doesRoomTypeStrictlyMatch(room, template)) targetNames.add(name);
+    if (
+      room.match_details?.partition !== 'compensatedRooms.roomList' &&
+      room.match_details?.status !== 'partial'
+    ) {
+      if (!normalRooms.has(name)) normalRooms.set(name, []);
+      normalRooms.get(name).push(room);
+    }
     const plan = room.sale_plan;
     if (
       !plan?.physicalRoomId ||
@@ -60,12 +83,67 @@ function compareVisiblePlans(observed, snapshot, rooms, template, incompleteName
   let allCovered = true;
   let targetCovered = true;
   let sawTarget = false;
+  const currentCards = new Map((snapshot.cards || []).map((card) => [card.name, card]));
   for (const [name, card] of observed) {
     const plans = byName.get(name);
     const physical = plans?.size === 1 ? plans.values().next().value : null;
-    const target =
+    let target =
       targetNames.has(name) ||
       doesRoomTypeStrictlyMatch(normalizeRoomCandidate({ title: name }), template);
+    if (Number(template?.room_count || template?.roomCount || template?.occupancy) === 3) {
+      const rates = normalRooms.get(name) || [];
+      const physicalIds = new Set(rates.map((room) => room.sale_plan?.physicalRoomId));
+      const layouts = rates.filter(
+        (room) => room.three_person_bedding && room.three_person_bedding !== 'unknown'
+      );
+      const visibleCard = currentCards.get(name);
+      if (visibleCard?.bedSummary) {
+        const visibleRoom = normalizeRoomCandidate({
+          title: name,
+          bed_summary: visibleCard.bedSummary
+        });
+        if (visibleRoom.three_person_bedding !== 'unknown') layouts.push(visibleRoom);
+        // Bind a header to a unique physical room on this snapshot only. It can
+        // supply beds for sibling rates, never a guest count or a price.
+        if (
+          physicalIds.size === 1 &&
+          rates[0].sale_plan?.physicalRoomId &&
+          (!visibleCard.visibleSaleRoomIds.length ||
+            rates.some((room) =>
+              visibleCard.visibleSaleRoomIds.includes(String(room.sale_plan?.saleRoomId))
+            ))
+        ) {
+          for (const room of rates) {
+            const { conflict, candidate } = reconcileCardBedding(room, visibleCard.bedSummary);
+            if (conflict) {
+              room.bed_conflict = true;
+              const previous = room.dom_verification;
+              room.dom_verification = {
+                ...previous,
+                status: 'conflict',
+                conflicts: [...new Set([...(previous?.conflicts || []), 'physical_beds'])]
+              };
+            } else if (candidate && !room.bed_conflict) {
+              Object.assign(room, candidate);
+            }
+          }
+        }
+      }
+      // The same physical bed layout applies to all prices on this card. An
+      // individual rate's occupancy cannot rule out an unopened sibling rate.
+      const excluded =
+        physicalIds.size <= 1 &&
+        layouts.length > 0 &&
+        layouts.every(
+          (room) =>
+            (!matchingOptions.includeFourPersonRoomsForThreePersonTemplate &&
+              room.three_person_bedding === 'unsupported') ||
+            (room.standard_title && !doesRoomTypeStrictlyMatch(room, template))
+        );
+      target = !excluded;
+      if (excluded) skippedNames.push(name);
+      else possibleNames.push(name);
+    }
     if (target) sawTarget = true;
     if (
       physical &&
@@ -80,7 +158,7 @@ function compareVisiblePlans(observed, snapshot, rooms, template, incompleteName
       if (target) targetCovered = false;
     }
   }
-  return { allCovered, targetCovered, sawTarget, coveredNames };
+  return { allCovered, targetCovered, sawTarget, coveredNames, skippedNames, possibleNames };
 }
 
 module.exports = { observeRoomCards, compareVisiblePlans };

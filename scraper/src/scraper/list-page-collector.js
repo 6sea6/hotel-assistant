@@ -52,6 +52,17 @@ async function collectListPageCandidates(listUrl, template = {}, rawFilters = {}
     edgePages: []
   };
   let candidates = [];
+  const knownDetailUrls = new Set(options.excludedDetailUrls);
+  const readPageCandidates = (html, url) => {
+    const pageCandidates = parseListPageCandidatesFromHtml(html, url, {
+      template,
+      filters,
+      knownDetailUrls,
+      sourceOrderOffset: candidates.length
+    });
+    for (const candidate of pageCandidates) knownDetailUrls.add(candidate.detailUrl);
+    return pageCandidates;
+  };
   const selectCandidates = () =>
     filterListPageCandidates(candidates, filters, options.excludedDetailUrls);
   let prefilter = selectCandidates();
@@ -63,11 +74,7 @@ async function collectListPageCandidates(listUrl, template = {}, rawFilters = {}
       const page = await fetchPageHtml(pageUrl, DESKTOP_HEADERS);
       htmlPageBodies.set(pageUrl, page.html || '');
       htmlPageCookies.set(pageUrl, page.cookieHeader || '');
-      const pageCandidates = parseListPageCandidatesFromHtml(page.html, pageUrl, {
-        template,
-        filters,
-        sourceOrderOffset: candidates.length
-      });
+      const pageCandidates = readPageCandidates(page.html, pageUrl);
       const pageRecord = {
         url: pageUrl,
         source: 'html',
@@ -139,11 +146,7 @@ async function collectListPageCandidates(listUrl, template = {}, rawFilters = {}
         continue;
       }
       const pageCandidates = replaySnapshot.html
-        ? parseListPageCandidatesFromHtml(replaySnapshot.html, pageUrl, {
-            template,
-            filters,
-            sourceOrderOffset: candidates.length
-          })
+        ? readPageCandidates(replaySnapshot.html, pageUrl)
         : [];
       const pageRecord = {
         url: pageUrl,
@@ -174,11 +177,7 @@ async function collectListPageCandidates(listUrl, template = {}, rawFilters = {}
     });
     const edgeStartedAt = Date.now();
     const applyEdgePage = (edgePage) => {
-      const pageCandidates = parseListPageCandidatesFromHtml(edgePage.html, edgePage.url, {
-        template,
-        filters,
-        sourceOrderOffset: candidates.length
-      });
+      const pageCandidates = readPageCandidates(edgePage.html, edgePage.url);
       const pageRecord = {
         url: edgePage.url,
         source: edgePage.source || 'edge-cdp',

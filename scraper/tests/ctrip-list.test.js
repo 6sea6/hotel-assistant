@@ -597,6 +597,49 @@ test('parseListPageCandidatesFromHtml raises default candidate cap to desired li
   assert.equal(candidates.at(-1).hotelId, '8119');
 });
 
+test('a 100-hotel list counts new stays after explicit inputs and overlapping snapshots', async () => {
+  const listUrl =
+    'https://hotels.ctrip.com/hotels/list?city=2&checkIn=2026-12-10&checkOut=2026-12-12';
+  const cards = Array.from({ length: 120 }, (_, i) => ({
+    id: String(81000 + i),
+    name: '列表酒店' + i
+  }));
+  const all = parseListPageCandidatesFromHtml(buildListHtml(cards), listUrl, {
+    desiredHotelCount: 120
+  });
+  const explicit = new Set(all.slice(0, 20).map((c) => c.detailUrl));
+  const decisions = [];
+  const result = await collectRawListPageCandidates(
+    listUrl,
+    {},
+    { desiredHotelCount: 100, maxCandidatesPerPage: 60 },
+    {
+      browserFirst: true,
+      autoEdge: true,
+      excludedDetailUrls: explicit,
+      captureListHtmlPagesWithEdge: async (_urls, _session, { onPage }) => {
+        for (const visible of [cards.slice(0, 80), cards]) {
+          const decision = await onPage({ url: listUrl, html: buildListHtml(visible) });
+          decisions.push([decision.selectedCount, decision.continue]);
+        }
+        return { pages: [], error: '' };
+      }
+    }
+  );
+  assert.deepEqual(decisions, [
+    [60, true],
+    [100, false]
+  ]);
+  assert.deepEqual(
+    result.detailUrls,
+    all.slice(20).map((c) => c.detailUrl)
+  );
+  assert.equal(
+    result.rejected.filter((c) => c.rejectReason === 'detail_already_requested').length,
+    20
+  );
+});
+
 test('parseListPageCandidatesFromHtml reads Edge DOM candidate JSON scripts', () => {
   const html = `
     <script type="application/json" data-source="edge-dom-candidates">

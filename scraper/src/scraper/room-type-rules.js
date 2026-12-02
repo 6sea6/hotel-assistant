@@ -8,7 +8,7 @@ const ROOM_TYPES = {
   TRIPLE: '三床房'
 };
 
-const BED_SIZE_SEGMENT = '(?:\\d+(?:\\.\\d+)?米)';
+const BED_SIZE_SEGMENT = '(?:宽?\\d+(?:\\.\\d+)?米的?)';
 const OPTIONAL_BED_SIZE_SEGMENT = `(?:${BED_SIZE_SEGMENT})?`;
 const SINGLE_BED_REGEX = new RegExp(
   `(\\d)张${OPTIONAL_BED_SIZE_SEGMENT}(?:单人床|小床|沙发床)${OPTIONAL_BED_SIZE_SEGMENT}`,
@@ -32,13 +32,50 @@ function countMatchedBeds(text, pattern) {
 }
 
 function getBedTypeCounts(text) {
-  const normalizedText = normalizeText(text);
+  const normalizedText = normalizeText(text).replace(/\s+/g, '');
   return {
     singleBedCount: countMatchedBeds(normalizedText, SINGLE_BED_REGEX),
     doubleBedCount: countMatchedBeds(normalizedText, DOUBLE_BED_REGEX),
     queenBedCount: countMatchedBeds(normalizedText, QUEEN_BED_REGEX),
     bunkBedCount: countMatchedBeds(normalizedText, BUNK_BED_REGEX)
   };
+}
+
+function hasConflictingBedWidths(bedText) {
+  const layout = normalizeText(bedText).replace(/\s+/g, '');
+  if (/或|[／/]|沙发床|上下铺/.test(layout)) return false;
+  const singles = layout.match(SINGLE_BED_REGEX) || [];
+  const doubles = [
+    ...(layout.match(DOUBLE_BED_REGEX) || []),
+    ...(layout.match(QUEEN_BED_REGEX) || [])
+  ];
+  if (singles.length !== 1 || doubles.length !== 1) return false;
+  const widths = [singles[0], doubles[0]].map((bed) =>
+    bed.startsWith('1张') ? Number(bed.match(/(\d+(?:\.\d+)?)米/)?.[1]) : NaN
+  );
+  // Two distinct bed labels with identical stated widths do not establish a mixed layout.
+  return widths[0] > 0 && widths[0] === widths[1];
+}
+
+function getThreePersonBedding(bedText) {
+  const layouts = normalizeText(bedText).split(/或者?|[／/]/);
+  const results = layouts.map((layout) => {
+    // Add-on beds are outside the fixed layout and need separate confirmation.
+    const fixedBeds = layout.split(/(?:另可|可额外|可付费|可|收费)加(?:床|装|配|\d)/, 1)[0];
+    const counts = getBedTypeCounts(fixedBeds);
+    const beds = counts.singleBedCount + counts.doubleBedCount + counts.queenBedCount;
+    if (
+      !beds ||
+      counts.bunkBedCount ||
+      (hasMixedBeds(counts) && hasConflictingBedWidths(fixedBeds))
+    )
+      return 'unknown';
+    if (beds >= 3 || hasMixedBeds(counts)) return 'supported';
+    return 'unsupported';
+  });
+  // A randomly assigned layout must work on its own.
+  if (results.includes('unsupported')) return 'unsupported';
+  return results.includes('unknown') ? 'unknown' : 'supported';
 }
 
 function hasExplicitTwinTitle(text) {
@@ -236,6 +273,8 @@ module.exports = {
   deriveRoomTypeFromStructuredBed,
   deriveSingleDoubleBedRoomType,
   getBedTypeCounts,
+  getThreePersonBedding,
+  hasConflictingBedWidths,
   hasExplicitBigBedTitle,
   hasExplicitTwinTitle,
   isAlternativeBetweenSingleBedStyles

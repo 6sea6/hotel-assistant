@@ -29,7 +29,9 @@ const {
   mergeRoomCandidates,
   selectBestRoom,
   buildRoomSelectionDiagnostics,
-  isPersistableRoomCandidate
+  isPersistableRoomCandidate,
+  doesRoomTypeStrictlyMatch,
+  threePersonPlanStatus
 } = require('./scraper/room-logic');
 const { captureRoomCandidatesDirect } = require('./scraper/api-replay');
 const {
@@ -808,6 +810,15 @@ async function scrapeCtripHotel(url, template, options = {}) {
     performance.waitDataMs = edgeCapture.elapsedMs;
     captureSteps.push('edge_cdp');
     applyCaptureResultToState(captureState, fallbackCapture);
+    // A fully observed room can be ineligible for this template and eligible for
+    // the next one. Keep it for diagnostics and local re-selection.
+    if (
+      !selectedRoom &&
+      fallbackCapture.roomBlocks?.length &&
+      !fallbackCapture.spiderErrorCodes?.length
+    ) {
+      normalizedRoomBlocks = fallbackCapture.roomBlocks;
+    }
     if (fallbackCapture.html) {
       parsedSources = [
         {
@@ -967,6 +978,21 @@ async function scrapeCtripHotel(url, template, options = {}) {
     options.matchingOptions || {}
   );
   const eligibleRooms = selectionDiagnostics.eligibleRooms;
+  const unresolvedThreePersonRooms =
+    Number(template.room_count || template.roomCount || template.occupancy) === 3
+      ? normalizedRoomBlocks.filter(
+          (room) =>
+            room.price > 0 &&
+            !room.price_locked &&
+            room.match_details?.status !== 'partial' &&
+            room.match_details?.partition !== 'compensatedRooms.roomList' &&
+            room.dom_verification?.evidence?.matchStatus !== 'partial' &&
+            threePersonPlanStatus(room, options.matchingOptions) === 'unresolved'
+        )
+      : [];
+  const unresolvedTarget = unresolvedThreePersonRooms.some(
+    (room) => room.three_person_bedding === 'unknown' || doesRoomTypeStrictlyMatch(room, template)
+  );
   performance.totalMs = durationSince(totalStartedAt);
   const captureMethod = browserFirst ? 'browser_first' : deriveCaptureMethod(captureSteps);
   const qualityFields = buildScrapeQualityFields({
@@ -984,17 +1010,21 @@ async function scrapeCtripHotel(url, template, options = {}) {
     edgeStartedBeforeHtmlDone,
     warnings
   });
+  const hasEvidenceConflict = normalizedRoomBlocks.some(
+    (room) => room.bed_conflict || room.dom_verification?.status === 'conflict'
+  );
   Object.assign(qualityFields, {
-    review_required: normalizedRoomBlocks.some(
-      (room) => room.dom_verification?.status === 'conflict'
-    ),
+    review_required:
+      hasEvidenceConflict ||
+      unresolvedThreePersonRooms.some((room) => room.dom_verification?.requires_occupancy_review),
     capture_complete: Boolean(
       (fallbackCapture?.captureComplete ||
         (fallbackCapture?.bookingUnavailable &&
           qualityFields.booking_unavailable &&
           !fallbackCapture?.spiderErrorCodes?.includes(203)) ||
         options.htmlPath) &&
-      !normalizedRoomBlocks.some((room) => room.dom_verification?.status === 'conflict')
+      !unresolvedTarget &&
+      !hasEvidenceConflict
     ),
     collected_at: new Date().toISOString(),
     mobile_html_enabled: options.includeMobileHtml === true,
@@ -1008,7 +1038,9 @@ async function scrapeCtripHotel(url, template, options = {}) {
       performance.directApiRequestCount
   });
   qualityFields.raw_capture_complete =
-    qualityFields.capture_complete && (fallbackCapture?.rawCaptureComplete ?? true);
+    qualityFields.capture_complete &&
+    !unresolvedThreePersonRooms.length &&
+    (fallbackCapture?.rawCaptureComplete ?? true);
   const edgeLoginFields = getEdgeLoginRequiredFields(fallbackCapture);
   perf.event('detail_quality', {
     phase: 'task_total',

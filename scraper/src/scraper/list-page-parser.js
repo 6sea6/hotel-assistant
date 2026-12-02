@@ -119,7 +119,6 @@ function parseListPageCandidatesFromHtml(html, baseUrl, options = {}) {
   const rawCandidates = parseHotelListCandidatesFromHtml(html, baseUrl, {
     template: options.template || {}
   });
-  const cappedCandidates = rawCandidates.slice(0, filters.maxCandidatesPerPage);
   const listStay = extractStayDates(baseUrl);
   let listParams;
   try {
@@ -127,7 +126,9 @@ function parseListPageCandidatesFromHtml(html, baseUrl, options = {}) {
   } catch {
     listParams = new URLSearchParams();
   }
-  return cappedCandidates.map((candidate, index) => {
+  const pageCandidates = [];
+  const newDetailUrls = new Set();
+  for (const candidate of rawCandidates) {
     // The list can carry the stay even when its hotel cards contain bare links.
     const detail = new URL(candidate.url);
     for (const fields of [DETAIL_ROOM_COUNT_FIELDS, DETAIL_CURRENCY_FIELDS]) {
@@ -141,10 +142,17 @@ function parseListPageCandidatesFromHtml(html, baseUrl, options = {}) {
       Object.entries(listStay).filter(([key, value]) => value && !detailStay[key])
     );
     candidate.url = buildDesktopUrl(detail.toString(), inherited);
-    return normalizeListPageCandidate(candidate, index, {
+    const normalized = normalizeListPageCandidate(candidate, pageCandidates.length, {
       sourceOrderOffset: options.sourceOrderOffset || 0
     });
-  });
+    pageCandidates.push(normalized);
+    // Keep repeated cards for metadata merging and rejection diagnostics. Only a
+    // new stay consumes a place in this snapshot's candidate budget.
+    if (!options.knownDetailUrls?.has(normalized.detailUrl))
+      newDetailUrls.add(normalized.detailUrl);
+    if (newDetailUrls.size >= filters.maxCandidatesPerPage) break;
+  }
+  return pageCandidates;
 }
 
 function mergeListPageCandidates(candidates = []) {

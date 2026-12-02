@@ -3,11 +3,83 @@ const assert = require('node:assert/strict');
 
 const {
   buildRoomSelectionDiagnostics,
+  mergeRoomCandidates,
   deriveStandardRoomType,
   normalizeRoomCandidate,
+  reconcileCardBedding,
   selectBestRoom,
-  selectMatchingRooms
+  selectMatchingRooms,
+  threePersonPlanStatus
 } = require('../src/scraper/room-logic');
+
+test('a three-person template needs bedding and the guest limit of the sale plan', () => {
+  const onlyLabel = { title: '亲子家庭房', standard_title: '家庭房', occupancy: 3 };
+  assert.equal(threePersonPlanStatus(onlyLabel), 'unresolved');
+  const mixed = { ...onlyLabel, bed_summary: '1张双人床及1张单人床' };
+  assert.equal(threePersonPlanStatus({ ...mixed, occupancy_source: 'physical' }), 'unresolved');
+  assert.equal(threePersonPlanStatus({ ...mixed, occupancy_source: 'sub' }), 'eligible');
+  assert.equal(
+    threePersonPlanStatus({ ...mixed, occupancy_source: 'sale', occupancy: 2 }),
+    'excluded'
+  );
+});
+
+test('equal observations of a sale plan retain its resolved guest limit and bedding', () => {
+  const provisional = normalizeRoomCandidate({
+    title: '精品双床房',
+    sale_plan: { saleRoomId: '8101', physicalRoomId: '8' },
+    price: 358,
+    occupancy: 3,
+    occupancy_source: 'physical'
+  });
+  const resolved = normalizeRoomCandidate({
+    ...provisional,
+    occupancy_source: 'sale',
+    bed_summary: '1张双人床 及 1张单人床'
+  });
+  for (const observations of [
+    [provisional, resolved],
+    [resolved, provisional]
+  ]) {
+    const merged = mergeRoomCandidates(observations);
+    assert.equal(merged.length, 1);
+    assert.deepEqual(
+      selectMatchingRooms(merged, { room_count: 3 }).map((room) => room.standard_title),
+      ['家庭房']
+    );
+  }
+  const ambiguous = {
+    ...resolved,
+    dom_verification: { status: 'unverified', requires_occupancy_review: true }
+  };
+  for (const pair of [
+    [resolved, ambiguous],
+    [ambiguous, resolved]
+  ]) {
+    const [merged] = mergeRoomCandidates(pair);
+    assert.equal(threePersonPlanStatus(merged), 'unresolved');
+    assert.deepEqual(selectMatchingRooms([merged], { room_count: 3 }), []);
+  }
+});
+
+test('a card refines a generic physical-room label while a bed conflict prevents selection', () => {
+  const room = normalizeRoomCandidate({
+    title: '精品双床房',
+    text: JSON.stringify({ physicalRoom: { bedInfo: { title: '双床' } } }),
+    bed_summary: '1张双人床及1张单人床',
+    occupancy: 3,
+    occupancy_source: 'dom',
+    price: 358
+  });
+  assert.equal(room.standard_title, '家庭房');
+  assert.equal(threePersonPlanStatus(room), 'eligible');
+  const disputed = { ...room, bed_conflict: true };
+  assert.equal(threePersonPlanStatus(disputed), 'unresolved');
+  assert.deepEqual(selectMatchingRooms([disputed], { room_count: 3 }), []);
+  const widths = reconcileCardBedding(room, '1张1.35米双人床及1张1.35米单人床').candidate;
+  assert.equal(threePersonPlanStatus(widths), 'unresolved');
+  assert.equal(threePersonPlanStatus({ ...widths, occupancy: 2 }), 'excluded');
+});
 
 test('deriveStandardRoomType treats big bed plus sofa bed as family room', () => {
   const room = {
@@ -134,6 +206,8 @@ test('selectMatchingRooms keeps occupancy exact by default and can optionally in
       standard_title: '家庭房',
       original_title: '标准家庭房',
       occupancy: 3,
+      occupancy_source: 'sale',
+      bed_summary: '1张双人床及1张单人床',
       price: 530,
       price_locked: false,
       windowStatus: '有窗',
@@ -144,6 +218,7 @@ test('selectMatchingRooms keeps occupancy exact by default and can optionally in
       standard_title: '家庭房',
       original_title: '亲子家庭房',
       occupancy: 4,
+      occupancy_source: 'sale',
       price: 560,
       price_locked: false,
       windowStatus: '有窗',
@@ -342,7 +417,7 @@ test('selectMatchingRooms skips non-cancellable and restricted-free-cancellation
       title: '豪华江景套房',
       standard_title: '大床房',
       original_title: '豪华江景套房',
-      occupancy: 3,
+      occupancy: 2,
       price: 1570,
       total_price: 7848,
       price_locked: false,
@@ -353,7 +428,7 @@ test('selectMatchingRooms skips non-cancellable and restricted-free-cancellation
       title: '豪华江景套房',
       standard_title: '大床房',
       original_title: '豪华江景套房',
-      occupancy: 3,
+      occupancy: 2,
       price: 1632,
       total_price: 8156,
       price_locked: false,
@@ -364,7 +439,7 @@ test('selectMatchingRooms skips non-cancellable and restricted-free-cancellation
       title: '豪华江景套房',
       standard_title: '大床房',
       original_title: '豪华江景套房',
-      occupancy: 3,
+      occupancy: 2,
       price: 1600,
       total_price: 8000,
       price_locked: false,
@@ -373,7 +448,7 @@ test('selectMatchingRooms skips non-cancellable and restricted-free-cancellation
     }
   ];
   const template = {
-    room_count: 3,
+    room_count: 2,
     room_type: '大床房'
   };
 
@@ -437,7 +512,7 @@ test('buildRoomSelectionDiagnostics records rejected and deduped room reasons', 
       title: '无价房',
       standard_title: '大床房',
       original_title: '无价房',
-      occupancy: 3,
+      occupancy: 2,
       price: null,
       price_locked: false,
       windowStatus: '有窗',
@@ -447,7 +522,7 @@ test('buildRoomSelectionDiagnostics records rejected and deduped room reasons', 
       title: '人数不足',
       standard_title: '大床房',
       original_title: '人数不足',
-      occupancy: 2,
+      occupancy: 1,
       price: 300,
       price_locked: false,
       windowStatus: '有窗',
@@ -457,7 +532,7 @@ test('buildRoomSelectionDiagnostics records rejected and deduped room reasons', 
       title: '可住房',
       standard_title: '大床房',
       original_title: '可住房',
-      occupancy: 3,
+      occupancy: 2,
       price: 400,
       price_locked: false,
       windowStatus: '有窗',
@@ -467,7 +542,7 @@ test('buildRoomSelectionDiagnostics records rejected and deduped room reasons', 
       title: '可住房',
       standard_title: '大床房',
       original_title: '可住房',
-      occupancy: 3,
+      occupancy: 2,
       price: 400,
       price_locked: false,
       windowStatus: '有窗',
@@ -476,7 +551,7 @@ test('buildRoomSelectionDiagnostics records rejected and deduped room reasons', 
   ];
 
   const diagnostics = buildRoomSelectionDiagnostics(roomBlocks, {
-    room_count: 3,
+    room_count: 2,
     room_type: '大床房'
   });
 

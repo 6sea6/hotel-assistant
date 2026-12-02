@@ -1,4 +1,9 @@
-const { PARTIAL_ROOM_HEADING } = require('./room-card-layout');
+const {
+  PARTIAL_ROOM_HEADING,
+  buildRoomCardLayoutSource,
+  createRoomCardLayout
+} = require('./room-card-layout');
+const { readOccupancyClaims } = require('../occupancy-claims');
 
 function createEdgeDomExtractBrowserHelpers() {
   const roomPattern =
@@ -296,7 +301,12 @@ module.exports = {
   createEdgeDomExtractLightweightBrowserHelpers
 };
 
-function collectVisibleSalePlanRows(targetKeys = [], partialHeading = PARTIAL_ROOM_HEADING) {
+function collectVisibleSalePlanRows(
+  targetKeys = [],
+  partialHeading = PARTIAL_ROOM_HEADING,
+  cardTools = createRoomCardLayout({}, partialHeading),
+  readClaims = readOccupancyClaims
+) {
   const visible = (element) => {
     const rect = element.getBoundingClientRect();
     const style = window.getComputedStyle(element);
@@ -304,26 +314,16 @@ function collectVisibleSalePlanRows(targetKeys = [], partialHeading = PARTIAL_RO
       rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden'
     );
   };
-  const roots = Array.from(
-    document.querySelectorAll(
-      '[data-test-id="mainRoomList"], [data-testid="mainRoomList"], [aria-label="hotelRoomList"]'
-    )
-  );
-  const root = roots.find(
-    (element) => visible(element) && !element.closest('[role="dialog"], [aria-modal="true"]')
-  );
+  const root = cardTools.getMainRoomRoot();
   if (!root) return { saleRows: [], scope: 'main_room_list_missing' };
-  const markers = Array.from(
-    root.querySelectorAll('div, span, p, h2, h3, h4, [role="heading"], button, [role="button"], a')
-  ).filter(
-    (element) =>
-      partialHeading.test((element.innerText || '').trim()) &&
-      visible(element) &&
-      !element.closest?.('[role="dialog"], [aria-modal="true"]')
-  );
   const saleRows = [];
   let unsupportedKeyCount = 0;
-  const rows = Array.from(root.querySelectorAll('[data-saleroom-key]')).slice(0, 160);
+  let unassignedOpaqueRow = false;
+  const opaqueCardNames = new Set();
+  const rows = root.querySelectorAll('[data-saleroom-key]');
+  const wanted = new Set(targetKeys);
+  const layout = cardTools.readRoomLayout(root);
+  const bedSummaries = new Map();
   const readPrice = (labelledElements, label) => {
     const values = labelledElements
       .filter((element) => element.getAttribute('aria-label').startsWith(label))
@@ -337,42 +337,56 @@ function collectVisibleSalePlanRows(targetKeys = [], partialHeading = PARTIAL_RO
     return unique.length === 1 ? unique[0] : null;
   };
   for (const row of rows) {
-    if (!visible(row) || row.closest('[role="dialog"], [aria-modal="true"]')) continue;
+    if (!cardTools.visibleSaleRow(row)) continue;
     // A wrapper containing other sale rows cannot attest one plan's price or capacity.
     if (row.querySelector?.('[data-saleroom-key]')) continue;
     const saleRoomKey = row.getAttribute('data-saleroom-key');
-    if (!/^\d+$/.test(String(saleRoomKey))) {
-      unsupportedKeyCount += 1;
+    const numericKey = /^\d+$/.test(String(saleRoomKey));
+    if (!numericKey) unsupportedKeyCount += 1;
+    if (!numericKey && !cardTools.hasTargetNames) continue;
+    const afterPartialMarker = layout.isPartial(row);
+    const card =
+      cardTools.hasTargetNames && !afterPartialMarker
+        ? cardTools.getRoomCard(row, root, layout)
+        : null;
+    const targetCard = card && cardTools.matchesTargetName(card.name);
+    if (!numericKey && !targetCard) {
+      if (!afterPartialMarker && !card) unassignedOpaqueRow = true;
       continue;
     }
-    if (targetKeys.length && !targetKeys.includes(saleRoomKey)) continue;
+    if (numericKey && !targetCard && wanted.size && !wanted.has(saleRoomKey)) continue;
+    if (!numericKey) opaqueCardNames.add(card.name);
     const text = (row.innerText || '').slice(0, 1800);
     const icons = Array.from(row.querySelectorAll('[class~="ic-adult"]')).filter(visible).length;
     const labelledElements = Array.from(row.querySelectorAll('[aria-label]')).filter(visible);
-    const counts = new Set();
-    for (const label of [
+    const { allowed, denied } = readClaims([
       text,
       row.getAttribute('aria-label'),
       ...labelledElements.map((el) => el.getAttribute('aria-label'))
-    ]) {
-      const pattern =
-        /最多\s*([1-9]\d*)\s*位(?:成人|客人|宾客)?(?=\s|$|[，,。；;、])|([1-9]\d*)\s*人\s*入住/g;
-      for (const match of (label || '').matchAll(pattern)) counts.add(Number(match[1] || match[2]));
+    ]);
+    const deniedConflict =
+      allowed.some((value) => denied.includes(value)) || denied.includes(icons);
+    if (card && !bedSummaries.has(card.node)) {
+      bedSummaries.set(card.node, cardTools.readCardBedSummary(card, layout));
     }
-    const [declaredOccupancy] = counts;
-    const afterPartialMarker = markers.some((marker) =>
-      Boolean(marker.compareDocumentPosition(row) & 4)
-    );
     saleRows.push({
-      saleRoomKey,
+      ...(numericKey ? { saleRoomKey } : { keyKind: 'opaque' }),
+      ...(card ? { cardName: card.name, bedSummary: bedSummaries.get(card.node) } : {}),
       displayText: text,
-      current: readPrice(labelledElements, 'Current price'),
+      current:
+        !numericKey &&
+        labelledElements.filter((el) => el.getAttribute('aria-label').startsWith('Current price'))
+          .length !== 1
+          ? null
+          : readPrice(labelledElements, 'Current price'),
       original: readPrice(labelledElements, 'Original price'),
       basis: /(?:^|\s)均(?:\s|$)|每晚均价/.test(text) ? 'nightly_average' : 'display_unknown',
       adultIcons: icons || null,
-      occupancy: counts.size > 1 ? null : declaredOccupancy || icons || null,
-      ...(counts.size > 1 ? { occupancyClaims: [...counts] } : {}),
-      matchStatus: markers.length ? (afterPartialMarker ? 'partial' : 'full') : 'unknown',
+      occupancy: allowed.length > 1 || deniedConflict ? null : allowed[0] || icons || null,
+      ...(allowed.length > 1 ? { occupancyClaims: allowed } : {}),
+      ...(denied.length ? { deniedOccupancies: denied } : {}),
+      ...(deniedConflict ? { occupancyConflict: true } : {}),
+      matchStatus: afterPartialMarker ? 'partial' : layout.hasPartialBoundary ? 'full' : 'unknown',
       breakfast: (text.match(/无早餐|\d+份早餐|含早餐/) || [])[0] || '',
       payment: (text.match(/在线付|到店付(?:需担保)?/) || [])[0] || '',
       cancellation: (text.match(/[^\n]{0,50}(?:免费取消|不可取消)/) || [])[0] || '',
@@ -380,24 +394,44 @@ function collectVisibleSalePlanRows(targetKeys = [], partialHeading = PARTIAL_RO
         ...new Set(text.split(/\s+/).filter((part) => /会员|贵宾价|专享|折扣券|钻石价/.test(part)))
       ]
     });
-    if (saleRows.length >= 12) break;
   }
-  return { saleRows, unsupportedKeyCount, scope: 'main_room_list' };
+  // Reuse the page's own coverage rules. Hidden prices, duplicate cards and
+  // unassigned controls prevent a visible quote from identifying an API rate.
+  const coverage = opaqueCardNames.size
+    ? cardTools.readRoomPlanCoverage({ root, layout, readBeds: false })
+    : null;
+  const completeOpaqueCards =
+    coverage && !coverage.ambiguous && !coverage.hasRemainingRooms
+      ? coverage.cards
+          .filter(
+            (card) =>
+              opaqueCardNames.has(card.name) &&
+              card.extraPlanCount === 0 &&
+              card.visiblePlanCount === saleRows.filter((row) => row.cardName === card.name).length
+          )
+          .map((card) => card.name)
+      : [];
+  return {
+    saleRows,
+    unsupportedKeyCount,
+    unassignedOpaqueRow,
+    completeOpaqueCards,
+    scope: 'main_room_list'
+  };
 }
 
-function buildSalePlanVerificationExpression(targetKeys = []) {
+function buildSalePlanVerificationExpression(targetKeys = [], roomNames = []) {
   return (
     '(' +
     collectVisibleSalePlanRows.toString() +
     ')(' +
-    JSON.stringify(
-      targetKeys
-        .map(String)
-        .filter((key) => /^\d+$/.test(key))
-        .slice(0, 12)
-    ) +
+    JSON.stringify(targetKeys.map(String).filter((key) => /^\d+$/.test(key))) +
     ', ' +
     PARTIAL_ROOM_HEADING +
+    ', ' +
+    buildRoomCardLayoutSource(JSON.stringify({ names: roomNames })) +
+    ', ' +
+    readOccupancyClaims.toString() +
     ')'
   );
 }

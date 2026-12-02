@@ -75,6 +75,7 @@ function summarizePriceFilter(result = {}) {
 }
 
 module.exports = {
+  normalizeDailyPriceLimit: toPositiveNumber,
   filterHotelsByPerPersonDailyPrice,
   getPerPersonDailyPrice,
   summarizePriceFilter

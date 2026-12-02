@@ -38,6 +38,9 @@ import {
 import {
   createEmptyTaskConsole,
   createQueueTask,
+  forgetQueueCheckpoint,
+  readQueueCheckpoints,
+  saveQueueCheckpoint,
   findQueueTaskByBackendTaskId,
   getRunningQueueTask,
   getSelectedQueueTask
@@ -76,6 +79,7 @@ const BACKEND_BUSY_RETRY_DELAY_MS = 1200;
 let activeCollectTaskId = '';
 let backendIdleRetryTimer = 0;
 let queueStartCheckInProgress = false;
+let checkpointFolder = '';
 /** @type {null|(() => void)} */
 let disposeAiTaskEventListener = null;
 const activeLoginNotifications = new Map();
@@ -550,6 +554,11 @@ async function executeCollectTask(task) {
 
   try {
     let result;
+    const dataFolder = await window.electronAPI.getDataPath?.();
+    if (task.resumeTaskId && task.checkpointFolder && dataFolder !== task.checkpointFolder) {
+      throw new Error('请切回保存此次采集进度的数据目录，再继续该任务。');
+    }
+    task.checkpointFolder = dataFolder || checkpointFolder;
     if (isRefresh) {
       result = await window.electronAPI.ai.refreshHotelData({
         amapKey: String(state.settings.amapApiKey || '').trim() || undefined,
@@ -565,6 +574,20 @@ async function executeCollectTask(task) {
     const reply = result.message || '任务已处理。';
     finishTaskConsole(result, reply, task);
     const paused = task.status === 'paused';
+    if (paused && task.console?.collectResult?.resumeTaskId) {
+      task.resumeTaskId = String(task.console.collectResult.resumeTaskId);
+    }
+    if (paused && task.resumeTaskId) {
+      const issue = task.console?.collectResult?.accessIssue;
+      saveQueueCheckpoint(
+        task,
+        task.checkpointFolder,
+        !isRecord(issue) || issue.requiresUserAction !== false
+      );
+    } else {
+      forgetQueueCheckpoint(task);
+      delete task.resumeTaskId;
+    }
     if (paused) {
       shouldRunNextImmediately = false;
       showNotification(
@@ -585,6 +608,7 @@ async function executeCollectTask(task) {
     }
   } catch (error) {
     if (isTaskCancellationError(error)) {
+      forgetQueueCheckpoint(task);
       cancelTaskConsole(task, '任务已取消');
       showTaskCancellationNotificationOnce(task);
     } else if (isBackendBusyError(error)) {
@@ -671,6 +695,62 @@ export function closeAiAssistant() {
 }
 
 async function initializeAiAssistant() {
+  checkpointFolder = (await window.electronAPI.getDataPath?.()) || '';
+  for (const previous of state.aiTaskQueue.filter(
+    (task) =>
+      task.status === 'paused' &&
+      task.checkpointFolder &&
+      task.checkpointFolder !== checkpointFolder
+  )) {
+    removeAiTaskQueueItem(previous.id);
+  }
+  const stored = readQueueCheckpoints(checkpointFolder).filter(
+    (entry) => !state.aiTaskQueue.some((task) => task.resumeTaskId === entry.resumeTaskId)
+  );
+  if (stored.length) {
+    const backend = await window.electronAPI.ai.getTaskStatus();
+    for (const entry of stored) {
+      // A renderer can reopen while the main process is still collecting.
+      if (backend.running && backend.id === entry.backendTaskId) continue;
+      const task = createQueueTask(
+        entry.template,
+        entry.url,
+        entry.listFilters,
+        entry.listUrlFilters,
+        entry.taskKind === 'refresh-data' ? 'refresh-data' : 'collect',
+        entry
+      );
+      task.checkpointFolder = checkpointFolder;
+      task.resumeTaskId = entry.resumeTaskId;
+      if (
+        backend.id === entry.backendTaskId &&
+        ['completed', 'partial', 'cancelled'].includes(backend.status)
+      ) {
+        forgetQueueCheckpoint(task);
+        continue;
+      }
+      task.status = 'paused';
+      task.resultSummary = entry.needsLogin
+        ? '采集已暂停，请确认登录后继续。'
+        : '批量采集进度已保存，可继续未完成的酒店。';
+      task.console = {
+        ...task.console,
+        taskKind: task.taskKind,
+        submitted: true,
+        template: task.template,
+        templateLabel: task.templateLabel,
+        hotelUrl: task.url || task.addressQuery,
+        collectResult: {
+          status: 'paused',
+          resumeTaskId: entry.resumeTaskId,
+          error: task.resultSummary,
+          accessIssue: { requiresUserAction: entry.needsLogin === true }
+        }
+      };
+      pushAiTaskQueueItem(task);
+      if (!getSelectedQueueTask()) syncDisplayedTask(task);
+    }
+  }
   if (!state.aiAssistantInitialized) {
     if (!state.aiTaskConsole) {
       setAiTaskConsole(createEmptyTaskConsole());
@@ -685,6 +765,17 @@ async function initializeAiAssistant() {
               ...(task.console || createEmptyTaskConsole()),
               taskId: event.taskId
             };
+          }
+          if (event.type === 'task:checkpoint-ready' && task.status === 'running') {
+            task.resumeTaskId = String(event.details?.resumeTaskId || '');
+            saveQueueCheckpoint(task, task.checkpointFolder);
+          }
+          if (
+            event.type === 'task:checkpoint-finished' &&
+            task.resumeTaskId === event.details?.resumeTaskId
+          ) {
+            forgetQueueCheckpoint(task);
+            delete task.resumeTaskId;
           }
           task.events = task.events || [];
           const existingCancelEvent =
@@ -787,6 +878,7 @@ export async function cancelAiTask() {
   try {
     const result = await window.electronAPI.ai.cancelTask();
     if (result.success) {
+      forgetQueueCheckpoint(runningTask);
       showTaskCancellationNotificationOnce(runningTask);
     } else {
       showNotification(result.error || '当前没有正在运行的任务', 'warning');
@@ -808,6 +900,7 @@ export function handleAiTaskInputKeydown(event) {
  */
 export function clearAiTaskRecords() {
   const runningTask = getRunningQueueTask();
+  forgetInactiveCheckpoints(runningTask);
   if (runningTask) {
     resetAiTaskQueueState({ keepRunningTask: true });
     syncDisplayedTask(runningTask);
@@ -826,6 +919,7 @@ export function clearAiTaskRecords() {
  */
 export function clearAiTaskQueue() {
   const runningTask = getRunningQueueTask();
+  forgetInactiveCheckpoints(runningTask);
   resetAiTaskQueueState({ keepRunningTask: Boolean(runningTask) });
   if (runningTask) {
     syncDisplayedTask(runningTask);
@@ -834,6 +928,12 @@ export function clearAiTaskQueue() {
     resetAiTaskConsole();
   }
   renderTaskConsole();
+}
+
+function forgetInactiveCheckpoints(runningTask) {
+  for (const task of state.aiTaskQueue) {
+    if (task.resumeTaskId !== runningTask?.resumeTaskId) forgetQueueCheckpoint(task);
+  }
 }
 
 /**
@@ -856,6 +956,8 @@ export function removeAiQueueTask(taskId) {
   const task = (state.aiTaskQueue || []).find((item) => String(item.id) === String(taskId));
   if (!task || task.status === 'running') return;
   removeAiTaskQueueItem(String(taskId));
+  if (!state.aiTaskQueue.some((other) => other.resumeTaskId === task.resumeTaskId))
+    forgetQueueCheckpoint(task);
   if (String(state.aiSelectedQueueTaskId) === String(taskId)) {
     const runningTask = getRunningQueueTask();
     const fallback = runningTask || state.aiTaskQueue[0] || null;
@@ -904,10 +1006,15 @@ export function retryAiQueueTask(taskId) {
   );
   if (sourceTask.status === 'paused') {
     const paused = sourceTask.console?.collectResult;
-    task.resumeTaskId = String(paused?.resumeTaskId || '');
+    task.resumeTaskId = String(paused?.resumeTaskId || sourceTask.resumeTaskId || '');
+    task.checkpointFolder = sourceTask.checkpointFolder;
     task.confirmLoginRecovery =
       !isRecord(paused?.accessIssue) || paused.accessIssue.requiresUserAction !== false;
+  } else if (sourceTask.status === 'failed' && sourceTask.resumeTaskId) {
+    task.resumeTaskId = sourceTask.resumeTaskId;
+    task.checkpointFolder = sourceTask.checkpointFolder;
   }
+  if (task.resumeTaskId) removeAiTaskQueueItem(String(sourceTask.id));
   pushAiTaskQueueItem(task);
   setAiSelectedQueueTaskId(task.id || '');
   setAiQueueSelectionPinned(false);
@@ -917,6 +1024,7 @@ export function retryAiQueueTask(taskId) {
 }
 
 function canRetryQueueTask(task = null) {
+  if (task?.taskKind === 'refresh-data') return true;
   if (!task || !task.template) return false;
   if (task.inputMode === 'address') {
     return Boolean(String(task.addressQuery || '').trim());

@@ -424,6 +424,6 @@ export function renderPausedView(taskState) {
     </div></div>
     ${renderTaskMeta(taskState)}
     ${renderTaskTimeline(taskState.steps, { compact: true })}
-    <div class="task-panel-actions"><button class="task-primary-inline-button" type="button" data-action="rerun-current-ai-task">${partial ? '重新尝试' : '人工确认后恢复未完成项目'}</button></div>
+    <div class="task-panel-actions"><button class="task-primary-inline-button" type="button" data-action="rerun-current-ai-task">${partial ? '重新尝试' : '继续未完成的项目'}</button></div>
   </div>`;
 }

@@ -6,6 +6,7 @@ const {
   deriveRoomTypeFromFallbackSignals,
   deriveRoomTypeFromStructuredBed,
   getBedTypeCounts,
+  getThreePersonBedding,
   hasExplicitBigBedTitle,
   hasExplicitTwinTitle,
   isAlternativeBetweenSingleBedStyles
@@ -18,6 +19,22 @@ test('getBedTypeCounts treats sofa bed as single bed', () => {
     queenBedCount: 1,
     bunkBedCount: 0
   });
+});
+
+test('three-person bedding requires one suitable layout for every possible assignment', () => {
+  for (const [bedText, expected] of [
+    ['2张1.5米双人床', 'unsupported'],
+    ['1张双人床 及 1张单人床', 'supported'],
+    ['1 张宽 1.5 米的双人床及 1 张宽 1.2 米的单人床', 'supported'],
+    ['1张1.35米双人床及1张1.35米单人床', 'unknown'],
+    ['1张大床 + 1张沙发床', 'supported'],
+    ['3张单人床', 'supported'],
+    ['1张大床 或 2张单人床', 'unsupported'],
+    ['2张1.5米双人床，可加1张单人床', 'unsupported'],
+    ['双床房', 'unknown']
+  ]) {
+    assert.equal(getThreePersonBedding(bedText), expected, bedText);
+  }
 });
 
 test('title hints distinguish big-bed and twin labels', () => {

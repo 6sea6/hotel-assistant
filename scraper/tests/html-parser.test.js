@@ -75,7 +75,24 @@ test('findRoomBlocksFromStructuredText extracts mixed-bed advanced twin room fro
   assert.equal(blocks[0].title, '高级双床间');
   assert.equal(blocks[0].standard_title, '家庭房');
   assert.equal(blocks[0].occupancy, 3);
+  assert.equal(blocks[0].occupancy_source, 'inferred');
+  assert.equal(blocks[0].three_person_bedding, 'supported');
   assert.equal(blocks[0].price, 530);
+});
+
+test('flat room text does not combine alternative bed layouts or establish a sale-row limit', () => {
+  const { threePersonPlanStatus } = require('../src/scraper/room-logic');
+  const [alternative] = findRoomBlocksFromStructuredText(
+    '高级双床房 房型摘要 1张大床 或 2张单人床 今日价格 ¥358'
+  );
+  assert.equal(alternative.occupancy, 2);
+  assert.equal(threePersonPlanStatus(alternative), 'excluded');
+
+  const [mixed] = findRoomBlocksFromStructuredText(
+    '高级双床房 房型摘要 1张双人床及1张单人床 今日价格 ¥358'
+  );
+  assert.equal(mixed.occupancy, 3);
+  assert.equal(threePersonPlanStatus(mixed), 'unresolved');
 });
 
 test('findRoomBlocksFromStructuredText ignores implausibly small decorative prices', () => {

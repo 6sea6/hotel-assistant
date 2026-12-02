@@ -239,6 +239,116 @@ test('partial target captures are reused only by the same room rule', async () =
   assert.deepEqual(calls, ['twin', 'family', 'all']);
 });
 
+test('an unindexed sale only permits a separate indexed scope when its physical room is accounted for', () => {
+  const {
+    inspectRoomPayload,
+    summarizeRoomCoverage
+  } = require('../src/scraper/room-response-completeness');
+  const template = { room_count: 3 };
+  const data = {
+    roomCount: 1,
+    roomList: [{ key: '1', subRoomList: [{ skey: 'a' }] }],
+    compensatedRooms: { roomList: [{ key: '2', subRoomList: [{ skey: 'b' }] }] },
+    physicRoomMap: { 1: { id: 1, name: '精品双床房' }, 2: { id: 2 }, 3: { id: 3 } },
+    saleRoomMap: {
+      a: { averagePrice: 358 },
+      b: { averagePrice: 251 },
+      c: { physicalRoomId: 3, averagePrice: 99 }
+    }
+  };
+  const inspect = (value) => inspectRoomPayload({ data: value }, template);
+  const original = inspect(data);
+  assert.deepEqual([...original.indexedNormalRooms], [['精品双床房', 1]]);
+  assert.equal(original.inventoryComplete, false);
+  assert.equal(summarizeRoomCoverage([original]).targetComplete, false);
+  for (const alter of [
+    (d) => {
+      d.saleRoomMap.c.physicalRoomId = 1;
+    },
+    (d) => {
+      delete d.saleRoomMap.c.physicalRoomId;
+    },
+    (d) => {
+      d.roomCount = 2;
+    },
+    (d) => {
+      d.hasMore = true;
+    },
+    (d) => {
+      delete d.saleRoomMap.a.averagePrice;
+    },
+    (d) => {
+      d.roomList[0].subRoomList.push({ skey: 'missing' });
+    },
+    (d) => {
+      d.roomList[0].subRoomList.push({ skey: 'a' });
+    }
+  ]) {
+    const changed = structuredClone(data);
+    alter(changed);
+    const next = inspect(changed);
+    assert.equal(next.indexedNormalRooms, null);
+    assert.equal(summarizeRoomCoverage([original, next]).indexedNormalRooms, null);
+  }
+});
+
+test('only successful supplementary room details can follow an inventory without superseding it', async () => {
+  const {
+    parseEdgeNetworkResponses
+  } = require('../src/scraper/edge-capture-modules/response-parser');
+  const inventory = {
+    data: {
+      roomCount: 1,
+      roomList: [{ key: '1', subRoomList: [{ skey: 'a' }] }],
+      physicRoomMap: {
+        1: { id: 1, name: '精品双床房', bedInfo: { title: '1张双人床及1张单人床' } }
+      },
+      saleRoomMap: { a: { id: 7, guestCount: 3, averagePrice: 358 } }
+    }
+  };
+  const pop = 'getHotelRoomPopInfoPCOnline';
+  for (const [path, status, body, expected] of [
+    [pop, 200, { data: {} }, true],
+    [pop, 200, { ResponseStatus: { Ack: 'Success' }, data: { roomPopInfo: {} } }, true],
+    [pop, 200, { ResponseStatus: { Ack: 'Success' }, data: { unknownSection: {} } }, false],
+    [pop, undefined, { data: { facilityList: [] } }, false],
+    [pop, 200, { data: { facilityList: [] }, ResponseStatus: { Ack: 'Failure' } }, false],
+    [pop, 403, { data: { facilityList: [] } }, false],
+    [pop, 200, { data: { facilityList: [], isLogin: false } }, false],
+    [pop, 200, { data: { ...inventory.data, hasMore: true } }, false],
+    ['getHotelRoomListInland', 200, { data: {} }, false],
+    [pop, 200, null, false]
+  ]) {
+    const url = 'https://example.invalid/';
+    const requestMeta = new Map([
+      [
+        'inventory',
+        {
+          url: url + 'getHotelRoomListInland',
+          status: 200,
+          cachedBodyResult: { body: JSON.stringify(inventory) }
+        }
+      ],
+      [
+        'next',
+        {
+          url: url + path,
+          status,
+          ...(body && { cachedBodyResult: { body: JSON.stringify(body) } })
+        }
+      ]
+    ]);
+    const stats = await parseEdgeNetworkResponses({
+      roomBlocks: [],
+      template: { room_count: 3 },
+      spiderErrorCodes: new Set(),
+      requestMeta,
+      incremental: true
+    });
+    assert.equal(stats.captureComplete, expected, JSON.stringify([path, status, body]));
+  }
+});
+
 test('room response coverage follows each referenced offer across incremental reads', async () => {
   const {
     parseEdgeNetworkResponses
@@ -247,13 +357,13 @@ test('room response coverage follows each referenced offer across incremental re
     roomCount: 3,
     roomList: [{ key: '1', subRoomList: ['1', '2', '3'].map((skey) => ({ skey })) }],
     physicRoomMap: {
-      1: { id: 1, name: '豪华双床房', occupancy: 3 },
-      2: { id: 2, name: '标准大床房', occupancy: 2 }
+      1: { id: 1, name: '豪华双床房', bedInfo: { title: '1张双人床及1张单人床' } },
+      2: { id: 2, name: '标准大床房', bedInfo: { title: '1张大床' } }
     },
     saleRoomMap: {
-      1: { id: 1, averagePrice: 397 },
-      2: { id: 2, averagePrice: 441 },
-      3: { id: 3, mealInfo: { title: '2份早餐' } },
+      1: { id: 1, occupancy: 3, averagePrice: 397 },
+      2: { id: 2, occupancy: 3, averagePrice: 441 },
+      3: { id: 3, occupancy: 3, mealInfo: { title: '2份早餐' } },
       4: { id: 4 }
     },
     compensatedRooms: { roomList: [{ key: '2', subRoomList: [{ skey: '4' }] }] }
@@ -265,7 +375,7 @@ test('room response coverage follows each referenced offer across incremental re
     roomBlocks,
     processedRequestIds: new Set(),
     incremental: true,
-    template: { room_type: '双床房', room_count: 3 },
+    template: { room_type: '家庭房', room_count: 3 },
     spiderErrorCodes: new Set()
   };
   function addResponse() {
@@ -389,6 +499,39 @@ test('checkpoint preserves complete results and rejects changed query', () => {
     assert.equal(restored.get(key).result.collectedAt, 'original');
     assert.equal(restored.get(key).result.resumedFromCheckpoint, true);
     assert.throws(() => new TaskCheckpoint(dir, 'test', { date: '2026-10-02' }, true), /查询条件/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('resume rechecks only uncommitted three-person results from before quote verification', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'checkpoint-beds-'));
+  try {
+    const checkpoint = new TaskCheckpoint(dir, 'beds', {});
+    const urls = ['new', 'committed', 'old'];
+    const keys = ['a', 'b', 'c'].map((letter) => letter.repeat(64));
+    urls.forEach((url, i) =>
+      checkpoint.record(keys[i], {
+        result: {
+          success: true,
+          resolvedUrl: url,
+          writeCommitted: i === 1,
+          pageSnapshot: { capture_complete: true },
+          templateSnapshot: { effectiveTemplate: { room_count: 3 } }
+        }
+      })
+    );
+    checkpoint.pause({ hotelInputs: urls.map((url) => ({ url })) });
+    for (const key of keys.slice(1)) {
+      const file = path.join(checkpoint.directory, key + '.json');
+      const old = JSON.parse(fs.readFileSync(file, 'utf8'));
+      delete old.threePersonQuoteChecked;
+      old.threePersonBeddingChecked = true;
+      fs.writeFileSync(file, JSON.stringify(old));
+    }
+    const restored = new TaskCheckpoint(dir, 'beds', {}, true);
+    assert.deepEqual([...restored.completed.keys()], keys.slice(0, 2));
+    assert.equal(require('../src/task-checkpoint').readPendingDetailUrl(dir, 'beds'), 'old');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

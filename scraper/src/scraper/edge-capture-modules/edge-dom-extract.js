@@ -1,4 +1,9 @@
-const { mergeRoomCandidates, selectMatchingRooms } = require('../room-logic');
+const {
+  mergeRoomCandidates,
+  reconcileCardBedding,
+  selectMatchingRooms,
+  threePersonPlanStatus
+} = require('../room-logic');
 const {
   findRoomBlocksFromStructuredText,
   findRoomBlocksFromHtml,
@@ -18,32 +23,131 @@ const EDGE_DOM_EXTRACT_TIMEOUT_MS = 6000;
 const EDGE_DOM_EXTRACT_FAST_TIMEOUT_MS = 1800;
 const EDGE_DOM_EXTRACT_API_COMPLETE_TIMEOUT_MS = 900;
 
-function verifySalePlanRows(candidates, payload) {
+function matchVisibleCardQuotes(rows, completeNames, allCandidates) {
+  const matches = new Map();
+  const signature = (price, breakfast) =>
+    Number(price) > 0 && breakfast ? JSON.stringify([Number(price), breakfast]) : '';
+  for (const name of completeNames) {
+    const visible = rows.filter((row) => row.cardName === name);
+    const plans = allCandidates.filter(
+      (room) =>
+        (room.original_title || room.title) === name &&
+        room.match_details?.status !== 'partial' &&
+        room.match_details?.partition !== 'compensatedRooms.roomList'
+    );
+    const physicalIds = new Set(plans.map((room) => room.sale_plan?.physicalRoomId));
+    if (
+      !visible.length ||
+      visible.length !== plans.length ||
+      physicalIds.size !== 1 ||
+      !plans[0].sale_plan?.physicalRoomId ||
+      visible.some((row) => row.matchStatus !== 'full') ||
+      plans.some(
+        (room) =>
+          room.match_details?.partition !== 'roomList' ||
+          !room.sale_plan?.saleRoomId ||
+          room.price_locked
+      )
+    )
+      continue;
+    const rowKeys = visible.map((row) => signature(row.current, row.breakfast));
+    const planKeys = plans.map((room) => signature(room.price, room.sale_plan?.breakfast));
+    // Require identical quote multisets, including rates omitted by the template.
+    // A repeated price/meal pair cannot identify its own row, even if capacity differs.
+    if (
+      rowKeys.includes('') ||
+      planKeys.includes('') ||
+      JSON.stringify([...rowKeys].sort()) !== JSON.stringify([...planKeys].sort())
+    )
+      continue;
+    for (const [index, key] of planKeys.entries()) {
+      const first = rowKeys.indexOf(key);
+      if (rowKeys.lastIndexOf(key) === first && visible[first].keyKind === 'opaque')
+        matches.set(plans[index], visible[first]);
+    }
+  }
+  return matches;
+}
+
+function verifySalePlanRows(
+  candidates,
+  payload,
+  allCandidates = candidates,
+  verifyOccupancy = false
+) {
   const rows = Array.isArray(payload?.saleRows) ? payload.saleRows : [];
+  const opaqueNames = new Set(
+    rows.filter((row) => row.keyKind === 'opaque').map((row) => row.cardName)
+  );
+  const visibleMatches =
+    verifyOccupancy && payload?.scope === 'main_room_list'
+      ? matchVisibleCardQuotes(rows, payload.completeOpaqueCards || [], allCandidates)
+      : new Map();
+  const rowsById = new Map();
+  let unsupportedKeys = Boolean(payload?.unsupportedKeyCount);
+  for (const row of rows) {
+    const key = String(row.saleRoomKey);
+    if (!/^\d+$/.test(key)) {
+      unsupportedKeys = true;
+      continue;
+    }
+    if (!rowsById.has(key)) rowsById.set(key, []);
+    rowsById.get(key).push(row);
+  }
+  const identities = new Map();
+  for (const room of allCandidates) {
+    const plan = room.sale_plan;
+    if (!plan?.saleRoomId) continue;
+    const id = String(plan.saleRoomId);
+    if (!identities.has(id)) identities.set(id, new Set());
+    identities
+      .get(id)
+      .add(JSON.stringify([String(plan.physicalRoomId || ''), String(plan.rateKey || '')]));
+  }
   let checked = 0;
   for (const room of candidates) {
+    if (room.bed_conflict) continue;
     const plan = room.sale_plan || {};
-    // No offline evidence establishes a compound-key/token-to-id mapping.
-    // Numeric literal keys alone can be compared; never split or persist tokens.
-    const matches = rows.filter(
-      (row) =>
-        /^\d+$/.test(String(row.saleRoomKey)) && String(plan.saleRoomId) === String(row.saleRoomKey)
-    );
-    if (matches.length !== 1) {
+    const id = String(plan.saleRoomId);
+    const matches = rowsById.get(id) || [];
+    const ambiguous = matches.length > 1 || identities.get(id)?.size > 1;
+    const row = matches[0] || visibleMatches.get(room);
+    if (!row || ambiguous) {
+      const requiresReview =
+        verifyOccupancy &&
+        (ambiguous ||
+          opaqueNames.has(room.original_title || room.title) ||
+          payload?.unassignedOpaqueRow);
       room.dom_verification = {
         status: 'unverified',
-        reason: matches.length
+        ...(requiresReview ? { requires_occupancy_review: true } : {}),
+        reason: ambiguous
           ? 'ambiguous_plan_key'
-          : payload?.unsupportedKeyCount ||
-              rows.some((row) => !/^\d+$/.test(String(row.saleRoomKey)))
-            ? 'unsupported_key_mapping'
-            : 'visible_plan_not_found'
+          : requiresReview
+            ? 'ambiguous_visible_quote'
+            : unsupportedKeys || !/^\d+$/.test(id)
+              ? 'unsupported_key_mapping'
+              : 'visible_plan_not_found'
       };
       continue;
     }
-    const row = matches[0];
     const conflicts = [];
-    if (row.occupancyClaims?.length > 1) conflicts.push('occupancy_labels');
+    const weakOccupancy =
+      room.occupancy_source === 'inferred' || room.occupancy_source === 'physical';
+    const sameCard = row.cardName === (room.original_title || room.title);
+    if (row.cardName && !sameCard) conflicts.push('physical_room');
+    const bedding =
+      row.cardName && sameCard && row.matchStatus !== 'partial'
+        ? reconcileCardBedding(room, row.bedSummary)
+        : null;
+    if (bedding?.conflict) {
+      room.bed_conflict = true;
+      conflicts.push('physical_beds');
+    }
+    if (row.occupancyClaims?.length > 1 || row.occupancyConflict)
+      conflicts.push('occupancy_labels');
+    if (!weakOccupancy && row.deniedOccupancies?.includes(Number(room.occupancy)))
+      conflicts.push('occupancy_denied');
     if (row.current != null && Number(room.price) !== Number(row.current))
       conflicts.push('current_price');
     if (
@@ -55,6 +159,7 @@ function verifySalePlanRows(candidates, payload) {
     if (
       row.occupancy != null &&
       room.occupancy != null &&
+      !weakOccupancy &&
       Number(row.occupancy) !== Number(room.occupancy)
     )
       conflicts.push('occupancy');
@@ -89,9 +194,27 @@ function verifySalePlanRows(candidates, payload) {
       status: conflicts.length ? 'conflict' : row.current != null ? 'corroborated' : 'unverified',
       conflicts,
       source: 'visible_main_room_sale_row',
+      ...(row.keyKind === 'opaque' ? { method: 'visible_card_price_breakfast' } : {}),
       evidence: row
     };
     checked += 1;
+    if (
+      !conflicts.length &&
+      row.current != null &&
+      row.matchStatus !== 'partial' &&
+      room.match_details?.status !== 'partial' &&
+      room.match_details?.partition !== 'compensatedRooms.roomList'
+    ) {
+      if (bedding?.candidate) {
+        room.bed_summary = bedding.candidate.bed_summary;
+        room.standard_title = bedding.candidate.standard_title;
+        room.three_person_bedding = bedding.candidate.three_person_bedding;
+      }
+      if (weakOccupancy && row.occupancy > 0) {
+        room.occupancy = row.occupancy;
+        room.occupancy_source = 'dom';
+      }
+    }
     if (!conflicts.length && row.current != null && room.price_details) {
       room.price_details = {
         ...room.price_details,
@@ -108,6 +231,26 @@ function verifySalePlanRows(candidates, payload) {
     // Local corroboration never changes API inventory completeness.
   }
   return checked;
+}
+
+function hasVerifiedTargetQuotes(rooms, template, matchingOptions) {
+  const selected = selectMatchingRooms(rooms, template, matchingOptions);
+  return (
+    selected.length > 0 &&
+    selected.every((room) => {
+      const row = room.dom_verification?.evidence;
+      return (
+        room.match_details?.partition === 'roomList' &&
+        room.dom_verification?.status === 'corroborated' &&
+        row?.matchStatus === 'full' &&
+        Number.isFinite(row.current) &&
+        row.current > 0 &&
+        row.current === room.price &&
+        Number.isInteger(row.occupancy) &&
+        row.occupancy === room.occupancy
+      );
+    })
+  );
 }
 
 function collectRoomCandidatesFromDomPayload(payload) {
@@ -244,20 +387,31 @@ async function extractEdgeDomRoomCandidates({
   const upcomingRooms = template
     ? selectMatchingRooms(candidateList, template, matchingOptions)
     : candidateList;
-  const verificationCandidates = upcomingRooms.filter(
-    (room) =>
-      room.sale_plan?.saleRoomId &&
-      room.price != null &&
-      !room.price_locked &&
+  const upcoming = new Set(upcomingRooms);
+  const threePersonTemplate =
+    Number(template?.room_count || template?.roomCount || template?.occupancy) === 3;
+  const verificationCandidates = candidateList.filter((room) => {
+    if (!room.sale_plan?.saleRoomId || room.price == null || room.price_locked) return false;
+    if (
+      threePersonTemplate &&
+      room.match_details?.status !== 'partial' &&
+      room.match_details?.partition !== 'compensatedRooms.roomList' &&
+      room.dom_verification?.status !== 'conflict' &&
+      // The raw batch cache can serve this inventory to another room-type template.
+      threePersonPlanStatus(room, matchingOptions) !== 'excluded'
+    )
+      return true;
+    return (
+      upcoming.has(room) &&
       (room.price_details?.basis === 'display_unknown' ||
         room.match_details?.status === 'unknown' ||
         !room.price_details?.conditions?.length)
-  );
+    );
+  });
   if (verificationCandidates.length) {
     const keys = [
       ...new Set(
         verificationCandidates
-          .slice(0, 6)
           .map((room) => String(room.sale_plan.saleRoomId))
           .filter((key) => /^\d+$/.test(key))
       )
@@ -266,11 +420,27 @@ async function extractEdgeDomRoomCandidates({
       const raw = await evaluateInSession(
         connection,
         sessionId,
-        buildSalePlanVerificationExpression(keys),
+        buildSalePlanVerificationExpression(
+          keys,
+          threePersonTemplate
+            ? [
+                ...new Set(
+                  verificationCandidates
+                    .map((room) => room.original_title || room.title)
+                    .filter(Boolean)
+                )
+              ]
+            : []
+        ),
         { timeoutMs: 900, signal }
       );
       const payload = typeof raw === 'string' ? safeJsonParse(raw) : raw;
-      const checked = verifySalePlanRows(verificationCandidates, payload);
+      const checked = verifySalePlanRows(
+        verificationCandidates,
+        payload,
+        candidateList,
+        threePersonTemplate
+      );
       domPhase.end('success', {
         dom_verified_plan_count: checked,
         dom_extract_api_complete: Boolean(apiCaptureComplete),
@@ -491,6 +661,7 @@ async function extractEdgeDomRoomCandidates({
 }
 
 module.exports = {
+  hasVerifiedTargetQuotes,
   verifySalePlanRows,
   collectRoomCandidatesFromDomPayload,
   createNoopPerf,

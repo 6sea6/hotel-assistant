@@ -13,6 +13,7 @@ const {
 } = require('./task-context');
 const { emitBatchItemDone, emitBatchItemError, emitBatchItemStart } = require('./task-events');
 const { SingleDetailRunner } = require('./single-detail-runner');
+const { detailCheckpointKey } = require('./task-capture-cache');
 const {
   buildBatchOutputPayload,
   buildBatchResult,
@@ -223,30 +224,18 @@ function formatDelaySeconds(delayMs) {
   return Math.max(0, Math.ceil(Number(delayMs || 0) / 1000));
 }
 
-function createAsyncLimiter(maxConcurrency) {
-  const concurrency = Math.max(1, Math.floor(Number(maxConcurrency) || 1));
+function createPostProcessingSlots(concurrency) {
   const queue = [];
-  let active = 0;
-
-  const runNext = () => {
-    while (active < concurrency && queue.length > 0) {
-      const entry = queue.shift();
-      active += 1;
-      Promise.resolve()
-        .then(entry.task)
-        .then(entry.resolve, entry.reject)
-        .finally(() => {
-          active -= 1;
-          runNext();
-        });
-    }
+  let available = concurrency;
+  const release = () => {
+    if (queue.length) queue.shift()();
+    else available += 1;
   };
-
-  return (task) =>
-    new Promise((resolve, reject) => {
-      queue.push({ task, resolve, reject });
-      runNext();
-    });
+  return async () => {
+    if (available > 0) available -= 1;
+    else await new Promise((resolve) => queue.push(resolve));
+    return release;
+  };
 }
 
 function resolveMaxBatchConcurrency(_args = {}, batchOptions = {}) {
@@ -391,6 +380,26 @@ class BatchOrchestrator {
     return this.runSequential({ concurrency, batchOptions });
   }
 
+  getBatchWork() {
+    if (this.batchWork) return this.batchWork;
+    const { checkpoint, effectiveTemplate, compareAppSettings, expandedInputs } = this.context;
+    const pending = [];
+    const restored = [];
+    for (const [offset, hotelInput] of expandedInputs.hotelInputs.entries()) {
+      const item = { hotelInput, index: offset + 1 };
+      if (checkpoint?.completed?.size) {
+        const key = detailCheckpointKey(hotelInput.url, effectiveTemplate, compareAppSettings);
+        if (checkpoint.completed.has(key)) {
+          restored.push({ ...item, key });
+          continue;
+        }
+      }
+      pending.push(item);
+    }
+    this.batchWork = { pending, restored };
+    return this.batchWork;
+  }
+
   createDetailScheduler(concurrency, batchOptions = {}) {
     const { args = {}, perf = null } = this.context;
     const configuredStartIntervalMs =
@@ -445,7 +454,7 @@ class BatchOrchestrator {
   }
 
   async runConcurrent({ concurrency, batchOptions }) {
-    const total = this.context.expandedInputs.hotelInputs.length;
+    const total = this.getBatchWork().pending.length;
     const effectiveConcurrency = getEffectiveBoundedConcurrency({
       requestedConcurrency: concurrency,
       total,
@@ -453,7 +462,7 @@ class BatchOrchestrator {
     });
 
     if (effectiveConcurrency <= 1) {
-      return this.runSequential({ concurrency, batchOptions });
+      return this.runSequential({ concurrency, batchOptions, parallelRequestedButDisabled: false });
     }
 
     if (this.context.edgeParallelDisabledReason) {
@@ -580,7 +589,7 @@ class BatchOrchestrator {
       }
 
       const batchStartedAt = Date.now();
-      const batchItemsDir = path.join(outputDir, 'batch-items');
+      const batchItemsDir = path.join(outputDir, 'batch-items', this.context.checkpoint?.id || '');
       if (!reportDisabled) {
         ensureDir(batchItemsDir);
       }
@@ -639,7 +648,7 @@ class BatchOrchestrator {
       });
 
       const batchStartedAt = Date.now();
-      const batchItemsDir = path.join(outputDir, 'batch-items');
+      const batchItemsDir = path.join(outputDir, 'batch-items', this.context.checkpoint?.id || '');
       if (!reportDisabled) {
         ensureDir(batchItemsDir);
       }
@@ -687,7 +696,8 @@ class BatchOrchestrator {
     batchPerf,
     reportDisabled,
     transitCache,
-    signal
+    signal,
+    restored = false
   }) {
     const {
       args,
@@ -707,7 +717,7 @@ class BatchOrchestrator {
     assertNotCancelled(signal);
     const itemEffectiveTemplate =
       worker && worker.effectiveTemplate ? worker.effectiveTemplate : effectiveTemplate;
-    emitBatchItemStart(emit, { index, total, taskId, hotelInput });
+    emitBatchItemStart(emit, { index, total, taskId, hotelInput, restored });
 
     const childOutputPath = reportDisabled
       ? ''
@@ -790,16 +800,17 @@ class BatchOrchestrator {
       });
     }
 
-    preparedResult = await this.retryUncollectedPreparedResult({
-      preparedResult,
-      detailContext,
-      hotelInput,
-      index,
-      total,
-      batchOptions,
-      batchPerf,
-      signal
-    });
+    if (!preparedResult.result.restoredFromCheckpoint)
+      preparedResult = await this.retryUncollectedPreparedResult({
+        preparedResult,
+        detailContext,
+        hotelInput,
+        index,
+        total,
+        batchOptions,
+        batchPerf,
+        signal
+      });
     const childResult = preparedResult.result;
     childResult.inputIndex = index;
     childResult.inputSource = hotelInput.source;
@@ -807,12 +818,14 @@ class BatchOrchestrator {
     childResult.listCandidate = hotelInput.listCandidate || null;
 
     const durationMs = durationSince(meta.itemStartedAt);
+    const detailPerformance = childResult.restoredFromCheckpoint ? null : childResult.performance;
     const performanceItem = {
       index,
       hotelId: hotelInput.hotelId,
       hotelName: childResult.hotelName,
       durationMs,
-      detail: childResult.performance || null
+      detail: detailPerformance || null,
+      ...(childResult.restoredFromCheckpoint && { restoredFromCheckpoint: true })
     };
     batchStats.recordTask({
       taskId: `${taskId}-${index}`,
@@ -822,30 +835,12 @@ class BatchOrchestrator {
       hotelId: hotelInput.hotelId,
       hotelName: childResult.hotelName,
       url: hotelInput.url,
-      waitDataMs:
-        (childResult.performance &&
-          childResult.performance.scrape &&
-          childResult.performance.scrape.waitDataMs) ||
-        0,
-      edgeMs:
-        (childResult.performance &&
-          childResult.performance.scrape &&
-          childResult.performance.scrape.edgeCaptureMs) ||
-        0,
-      apiReplayMs:
-        (childResult.performance &&
-          childResult.performance.scrape &&
-          childResult.performance.scrape.directReplayMs) ||
-        0,
-      htmlMs:
-        (childResult.performance &&
-          childResult.performance.scrape &&
-          childResult.performance.scrape.htmlMs) ||
-        0,
-      transitMs: (childResult.performance && childResult.performance.transitMs) || 0,
-      saveMs:
-        ((childResult.performance && childResult.performance.outputWriteMs) || 0) +
-        ((childResult.performance && childResult.performance.appWriteMs) || 0),
+      waitDataMs: detailPerformance?.scrape?.waitDataMs || 0,
+      edgeMs: detailPerformance?.scrape?.edgeCaptureMs || 0,
+      apiReplayMs: detailPerformance?.scrape?.directReplayMs || 0,
+      htmlMs: detailPerformance?.scrape?.htmlMs || 0,
+      transitMs: detailPerformance?.transitMs || 0,
+      saveMs: (detailPerformance?.outputWriteMs || 0) + (detailPerformance?.appWriteMs || 0),
       captureMethod: (childResult.pageSnapshot && childResult.pageSnapshot.capture_method) || '',
       waitReason: (childResult.pageSnapshot && childResult.pageSnapshot.wait_reason) || ''
     });
@@ -1112,17 +1107,19 @@ class BatchOrchestrator {
     this.context.metrics?.recordFailure(error.code || error.name || 'unknown');
     const { taskId, emit, expandedInputs } = this.context;
     const hotelInput = (meta && meta.hotelInput) || expandedInputs.hotelInputs[index - 1] || {};
+    const durationMs = meta?.itemStartedAt != null ? durationSince(meta.itemStartedAt) : 0;
     const failedItem = {
       index,
       url: hotelInput.url,
       source: hotelInput.source,
       hotelId: hotelInput.hotelId,
+      durationMs,
       error: error && error.message ? error.message : String(error)
     };
     batchStats.recordTask({
       taskId: `${taskId}-${index}`,
       status: 'failed',
-      elapsedMs: 0,
+      elapsedMs: durationMs,
       index,
       hotelId: hotelInput.hotelId,
       url: hotelInput.url
@@ -1136,13 +1133,14 @@ class BatchOrchestrator {
       childPayload: null,
       savedHtmlFiles: [],
       failedItem,
-      durationMs: 0,
+      durationMs,
       performanceItem: null,
       uncollectedItem: null
     };
   }
 
   async runPipelinedBatchItems({
+    pending,
     concurrency,
     effectiveConcurrency,
     batchItemsDir,
@@ -1154,9 +1152,9 @@ class BatchOrchestrator {
     edgeWorkers = [],
     transitCache
   }) {
-    const { expandedInputs } = this.context;
+    const total = this.context.expandedInputs.hotelInputs.length;
     const transitConcurrency = Math.min(MAX_TRANSIT_CONCURRENCY, effectiveConcurrency);
-    const limitTransit = createAsyncLimiter(transitConcurrency);
+    const acquirePostProcessing = createPostProcessingSlots(transitConcurrency);
     const resultSettlements = [];
     const trackResultPromise = (resultPromise) => {
       resultSettlements.push(
@@ -1169,21 +1167,24 @@ class BatchOrchestrator {
     };
 
     let scrapeError = null;
+    let postProcessingAbort = null;
     const scrapeRun = await runBoundedWorkers({
-      items: expandedInputs.hotelInputs,
+      items: pending,
       requestedConcurrency: concurrency,
       workerContexts: edgeWorkers,
       maxConcurrency: effectiveConcurrency,
       signal,
-      runItem: async ({ item: hotelInput, index, total, worker }) => {
+      runItem: async ({ item: { hotelInput, index }, worker }) => {
         let detailContext = null;
         let meta = null;
         let schedulerStarted = false;
         let schedulerRecorded = false;
 
         try {
+          if (postProcessingAbort) throw postProcessingAbort;
           await this.detailScheduler.beforeStart({ index, total, signal });
           schedulerStarted = true;
+          if (postProcessingAbort) throw postProcessingAbort;
           const preparedContext = this.createPreparedBatchDetailContext({
             hotelInput,
             index,
@@ -1201,12 +1202,16 @@ class BatchOrchestrator {
           const preparedScrape = await this.singleDetailRunner.collectPreparedScrape(detailContext);
           this.detailScheduler.recordOutcome(preparedScrape.scraped || {}, { index, total });
           schedulerRecorded = true;
-          const resultPromise = limitTransit(async () => {
+          // A worker may hold one collected page while waiting for a free post-processing slot.
+          // It cannot start a further page until this one begins post-processing.
+          const release = await acquirePostProcessing();
+          const resultPromise = (async () => {
             try {
+              if (postProcessingAbort) throw postProcessingAbort;
               assertNotCancelled(signal);
               const preparedResult =
                 await this.singleDetailRunner.completePreparedScrape(preparedScrape);
-              return this.mapPreparedBatchResult({
+              return await this.mapPreparedBatchResult({
                 preparedResult,
                 detailContext,
                 index,
@@ -1219,11 +1224,14 @@ class BatchOrchestrator {
               });
             } catch (error) {
               if (isCancellationError(error, signal)) {
+                postProcessingAbort ||= error;
                 throw error;
               }
               return this.mapPreparedBatchError({ error, index, total, meta, batchStats });
+            } finally {
+              release();
             }
-          });
+          })();
           trackResultPromise(resultPromise);
           return { index, resultPromise };
         } catch (error) {
@@ -1263,7 +1271,42 @@ class BatchOrchestrator {
     };
   }
 
-  async runPreparedBatchItems({
+  async runPreparedBatchItems(options) {
+    const { pending, restored } = this.getBatchWork();
+    const total = this.context.expandedInputs.hotelInputs.length;
+    const restoredResults = [];
+    for (const { hotelInput, index, key } of restored) {
+      assertNotCancelled(options.signal);
+      const { context, meta } = this.createPreparedBatchDetailContext({
+        ...options,
+        hotelInput,
+        index,
+        total,
+        restored: true
+      });
+      const preparedResult = this.context.checkpoint.get(key);
+      restoredResults.push(
+        await this.mapPreparedBatchResult({
+          ...options,
+          preparedResult,
+          detailContext: context,
+          index,
+          total,
+          meta
+        })
+      );
+    }
+    const run = await this.runPendingBatchItems({ ...options, pending });
+    if (restoredResults.length) {
+      run.results = [...run.results, ...restoredResults].sort(
+        (left, right) => left.index - right.index
+      );
+    }
+    return run;
+  }
+
+  async runPendingBatchItems({
+    pending,
     concurrency,
     effectiveConcurrency,
     batchItemsDir,
@@ -1274,7 +1317,7 @@ class BatchOrchestrator {
     signal,
     edgeWorkers = []
   }) {
-    const { expandedInputs } = this.context;
+    const total = this.context.expandedInputs.hotelInputs.length;
     const transitCache = createTransitCache();
 
     const supportsPipeline =
@@ -1285,6 +1328,7 @@ class BatchOrchestrator {
 
     if (supportsPipeline) {
       return this.runPipelinedBatchItems({
+        pending,
         concurrency,
         effectiveConcurrency,
         batchItemsDir,
@@ -1299,13 +1343,13 @@ class BatchOrchestrator {
     }
 
     return runPreparedDetailBatch({
-      items: expandedInputs.hotelInputs,
+      items: pending,
       requestedConcurrency: concurrency,
       workerContexts: edgeWorkers,
       maxConcurrency: effectiveConcurrency,
       signal,
       singleDetailRunner: this.singleDetailRunner,
-      createDetailContext: async ({ item: hotelInput, index, total, worker }) => {
+      createDetailContext: async ({ item: { hotelInput, index }, worker }) => {
         await this.detailScheduler.beforeStart({ index, total, signal });
         try {
           const preparedContext = this.createPreparedBatchDetailContext({
@@ -1331,7 +1375,7 @@ class BatchOrchestrator {
           throw error;
         }
       },
-      mapPreparedResult: async ({ preparedResult, detailContext, index, total, meta }) => {
+      mapPreparedResult: async ({ preparedResult, detailContext, item: { index }, meta }) => {
         this.detailScheduler.recordOutcome(preparedResult.result || {}, { index, total });
         if (meta) meta.schedulerRecorded = true;
         return this.mapPreparedBatchResult({
@@ -1346,7 +1390,7 @@ class BatchOrchestrator {
           signal
         });
       },
-      mapDetailError: async ({ error, index, total, meta }) => {
+      mapDetailError: async ({ error, item: { index }, meta }) => {
         if (meta && meta.schedulerStarted && !meta.schedulerRecorded) {
           this.detailScheduler.recordError(error, { index, total });
           meta.schedulerRecorded = true;

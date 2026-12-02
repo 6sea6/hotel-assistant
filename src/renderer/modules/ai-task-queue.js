@@ -113,3 +113,79 @@ export function createQueueTask(
     cancelNoticeShown: false
   };
 }
+
+// The manifest and quotes belong to the collector. Keep only the input needed
+// to offer the explicit Resume action after the desktop process exits.
+export function saveQueueCheckpoint(task, folder, needsLogin = false) {
+  if (!folder || !/^[a-zA-Z0-9_-]{1,160}$/.test(task.resumeTaskId || '')) return;
+  const {
+    resumeTaskId,
+    url,
+    inputMode,
+    addressQuery,
+    listFilters,
+    listUrlFilters,
+    collectionPolicy,
+    taskKind,
+    backendTaskId
+  } = task;
+  const template = { id: task.templateId, name: task.templateName };
+  try {
+    window.localStorage?.setItem(
+      queueCheckpointPrefix(folder) + resumeTaskId,
+      JSON.stringify({
+        resumeTaskId,
+        template,
+        url,
+        inputMode,
+        addressQuery,
+        listFilters,
+        listUrlFilters,
+        collectionPolicy,
+        taskKind,
+        needsLogin,
+        backendTaskId
+      })
+    );
+  } catch (error) {
+    console.warn('无法保存任务队列的恢复入口', error.message);
+  }
+}
+
+function queueCheckpointPrefix(folder) {
+  return 'hotel-collection-progress/' + encodeURIComponent(folder) + '/';
+}
+
+export function forgetQueueCheckpoint(task) {
+  if (!task?.checkpointFolder || !task.resumeTaskId) return;
+  try {
+    window.localStorage?.removeItem(
+      queueCheckpointPrefix(task.checkpointFolder) + task.resumeTaskId
+    );
+  } catch (error) {
+    console.warn('无法清除任务队列的恢复入口', error.message);
+  }
+}
+
+export function readQueueCheckpoints(folder) {
+  if (!folder) return [];
+  const entries = [];
+  const prefix = queueCheckpointPrefix(folder);
+  const storage = window.localStorage;
+  for (let i = 0; storage && i < storage.length; i++) {
+    const key = storage.key(i);
+    if (!key?.startsWith(prefix)) continue;
+    try {
+      const entry = JSON.parse(storage.getItem(key));
+      if (
+        entry?.template &&
+        /^[a-zA-Z0-9_-]{1,160}$/.test(entry.resumeTaskId) &&
+        prefix + entry.resumeTaskId === key
+      )
+        entries.push(entry);
+    } catch (error) {
+      console.warn('无法读取任务队列的恢复入口', error.message);
+    }
+  }
+  return entries;
+}

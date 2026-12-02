@@ -16,6 +16,7 @@ const {
   EDGE_CDP_COMMAND_TIMEOUT_MS,
   EDGE_CDP_SHORT_TIMEOUT_MS,
   buildCdpSendOptions,
+  isAbortLikeError,
   isTimeoutLikeError
 } = require('./edge-retry-policy');
 const { parseEdgeNetworkResponses } = require('./response-parser');
@@ -101,6 +102,7 @@ function buildEdgeResponseParseFields(parseStats) {
     parsed_response_count: parseStats.parsedResponseCount,
     room_response_count: parseStats.roomResponseCount,
     skipped_response_count: parseStats.skippedResponseCount,
+    skipped_ancillary_response_count: parseStats.skippedAncillaryResponseCount,
     duplicate_room_response_skipped_count: parseStats.duplicateRoomResponseSkippedCount,
     room_response_url_fallback_count: parseStats.roomResponseUrlFallbackCount,
     fallback_full_parse_used: parseStats.fallbackFullParseUsed,
@@ -241,6 +243,7 @@ async function runEdgeTargetCapture({
     let pageCoverage = null;
     let readCards = true;
     let coveredNames = [];
+    let possibleNames = [];
     let observedNormalOffers = false;
     let minimumRoomCount = 0;
     let needsRemainingRooms = false;
@@ -253,7 +256,11 @@ async function runEdgeTargetCapture({
           pageCoverage = await evaluateInSession(
             connection,
             sessionId,
-            buildRoomPlanCoverageExpression({ names }),
+            buildRoomPlanCoverageExpression({
+              names,
+              readBeds:
+                Number(template?.room_count || template?.roomCount || template?.occupancy) === 3
+            }),
             { signal, timeoutMs: 1800 }
           );
         } catch (error) {
@@ -276,9 +283,18 @@ async function runEdgeTargetCapture({
         pageCoverage,
         roomBlocks,
         template,
-        stats.incompleteRoomNames
+        stats.incompleteRoomNames,
+        matchingOptions
       );
-      coveredNames = coverage.coveredNames;
+      coveredNames = [...coverage.coveredNames, ...coverage.skippedNames];
+      possibleNames = coverage.possibleNames;
+      if (
+        stats.inventoryComplete &&
+        stats.incompleteRoomNames?.length &&
+        stats.incompleteRoomNames.every((name) => coverage.skippedNames.includes(name))
+      ) {
+        stats.targetComplete = true;
+      }
       stats.observedNormalOffers = observedNormalOffers || minimumRoomCount > 0;
       if (stats.soldOut) {
         if (stats.observedNormalOffers) {
@@ -302,6 +318,30 @@ async function runEdgeTargetCapture({
       stats.fastPathComplete &&= targetCovered;
       stats.targetComplete &&= targetCovered;
       stats.captureComplete &&= coverage.allCovered && stats.targetComplete;
+      const index = stats.indexedNormalRooms;
+      if (
+        index &&
+        coverage.allCovered &&
+        coverage.sawTarget &&
+        pageCoverage?.scope === 'main_room_list' &&
+        !pageCoverage.ambiguous &&
+        !pageCoverage.hasRemainingRooms &&
+        !pageCoverage.hasUnassignedNormalOffers &&
+        index.size >= minimumRoomCount &&
+        index.size === observedCards.size &&
+        index.size === pageCoverage.cards.length &&
+        pageCoverage.cards.every(
+          (card) =>
+            card.extraPlanCount === 0 &&
+            card.visiblePlanCount === index.get(card.name) &&
+            // For multiple offers on one card, coverage needs every literal sale ID.
+            (card.visiblePlanCount === 1 ||
+              card.visibleSaleRoomIds.length === card.visiblePlanCount)
+        )
+      ) {
+        stats.targetOnlyCoverage = true;
+        stats.targetComplete = true;
+      }
     }
     const parseReadableResponses = async () => {
       if (
@@ -353,7 +393,7 @@ async function runEdgeTargetCapture({
             coveredNames,
             needsRemainingRooms,
             type: deriveStandardRoomType({ title }) || title,
-            names: [...new Set([title, ...names])],
+            names: [...new Set([title, ...names, ...possibleNames])],
             pricedNames: [
               ...new Set(
                 selectMatchingRooms(roomBlocks, template, matchingOptions)
@@ -378,6 +418,14 @@ async function runEdgeTargetCapture({
       await notifyLoginPromptIfDetected('edge_settle_room_list');
     } catch (error) {
       settlePhase.error(error);
+      if (
+        !signal?.aborted &&
+        !error.accessIssue &&
+        !isAbortLikeError(error) &&
+        (isTimeoutLikeError(error) || /\bRoom settle timeout:/.test(error.message))
+      ) {
+        await notifyLoginPromptIfDetected('edge_settle_timeout');
+      }
       throw error;
     }
 
@@ -417,6 +465,7 @@ async function runEdgeTargetCapture({
         debugHotelId,
         roomApiDebugIndex,
         processedRequestIds,
+        previousPageCoverage: earlyParseStats,
         matchingOptions,
         signal
       });

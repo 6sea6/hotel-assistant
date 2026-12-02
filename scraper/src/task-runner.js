@@ -1,11 +1,15 @@
 const { appVersion, createTaskMetrics } = require('./capture-observability');
 const path = require('path');
 const { POLICY_VERSION, getCtripAccessController } = require('./ctrip-access-controller');
-const { TaskCheckpoint } = require('./task-checkpoint');
+const { TaskCheckpoint, checkpointSelection } = require('./task-checkpoint');
 const { TaskCaptureCache } = require('./task-capture-cache');
 const { requireSharedCompareAppModule } = require('./compare-app/shared-module');
 const { BASE_COMPARE_APP_SETTINGS } = requireSharedCompareAppModule('constants.js');
-const { findTemplateInStore, loadCompareAppStore } = require('./compare-app-bridge');
+const {
+  findTemplateInStore,
+  getCompareAppStorePath,
+  loadCompareAppStore
+} = require('./compare-app-bridge');
 const {
   describeExpandedInput,
   expandCtripHotelInputs,
@@ -361,6 +365,7 @@ async function runHotelImportTask(rawArgs = {}, options = {}) {
       if (args['apply-output']) {
         emit('apply:start', '正在回写已复核的采集结果');
         applyReviewedOutput(args['apply-output'], latestRunPath, startedAt, {
+          expectedDigest: args['expected-output-digest'],
           overwriteExistingGroup: Boolean(args['overwrite-existing-group']),
           deleteFilteredGroup: Boolean(args['delete-filtered-group'])
         });
@@ -455,6 +460,7 @@ async function runHotelImportTask(rawArgs = {}, options = {}) {
       const outputDir = path.resolve('output');
       ensureDir(outputDir);
       const resumeId = args['resume-task-id'] || args.resumeTaskId || '';
+      const addressQuery = getAddressQueryFromArgs(args);
       const checkpoint = new TaskCheckpoint(
         path.join(outputDir, 'task-progress'),
         resumeId || taskId,
@@ -465,12 +471,23 @@ async function runHotelImportTask(rawArgs = {}, options = {}) {
           url: args.url || '',
           urls: args.urls || '',
           text: args.text || '',
-          address: args.addressQuery || '',
+          address: addressQuery,
           filters: normalizeListFiltersFromArgs(args),
           settings: compareAppSettings,
           roomRules: effectiveTemplate.room_types || effectiveTemplate.roomTypes || []
         },
-        Boolean(resumeId)
+        Boolean(resumeId),
+        {
+          requireReport: reportLevel !== 'off',
+          attemptStartedAtMs:
+            options.attemptStartedAtMs ??
+            (typeof startedAt === 'number' ? startedAt : Date.parse(startedAt)),
+          selection: checkpointSelection(args, effectiveTemplate, addressQuery),
+          onFinished: (resumeTaskId) =>
+            emit('task:checkpoint-finished', '批量任务已结束', { resumeTaskId }),
+          storeIdentity: getCompareAppStorePath(),
+          exclusiveResume: true
+        }
       );
 
       metrics.restoreCheckpoint(checkpoint);
@@ -554,7 +571,6 @@ async function runHotelImportTask(rawArgs = {}, options = {}) {
         }
 
         assertNotCancelled(signal);
-        const addressQuery = getAddressQueryFromArgs(args);
         if (args.inputMode === 'address' && !addressQuery) {
           throw new Error('请输入地址或目的地。');
         }
@@ -698,6 +714,8 @@ async function runHotelImportTask(rawArgs = {}, options = {}) {
         }
 
         if (expandedInputs.inputMode !== 'detail' || expandedInputs.hotelInputs.length !== 1) {
+          checkpoint.beginBatch(expandedInputs);
+          emit('task:checkpoint-ready', '批量采集进度已保存', { resumeTaskId: checkpoint.id });
           const batchResult = await runBatchHotelImportTask({
             metrics,
             args,
@@ -736,6 +754,7 @@ async function runHotelImportTask(rawArgs = {}, options = {}) {
           });
           const measuredResult = metrics.finish(batchResult);
           await writeLatestRunFileAsync(latestRunPath, buildRunSummary(measuredResult));
+          if (batchResult.status !== 'paused') checkpoint.finishBatch();
           return measuredResult;
         }
 
@@ -789,7 +808,12 @@ async function runHotelImportTask(rawArgs = {}, options = {}) {
         });
         return result;
       } catch (error) {
-        if (!error.accessIssue) throw error;
+        if (!error.accessIssue) {
+          // No reviewed batch can be applied from this failed attempt. A retry
+          // within the same desktop operation may immediately reopen the journal.
+          checkpoint.releaseClaim();
+          throw error;
+        }
         checkpoint.pause();
         metrics.recordFailure(error.accessIssue.kind);
         const paused = metrics.finish({
@@ -806,6 +830,7 @@ async function runHotelImportTask(rawArgs = {}, options = {}) {
         });
         return paused;
       } finally {
+        checkpoint.endRun();
         captureCache.clear();
         if (autoEdge && autoEdgePid) {
           await perf.runPhase('close_resource', { taskId }, async () => {

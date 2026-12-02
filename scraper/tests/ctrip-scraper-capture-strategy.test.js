@@ -114,18 +114,23 @@ function installScraperMocks(state = {}) {
     })
   );
   mockedPaths.push(
-    installMock('../src/scraper/room-logic', {
-      mergeRoomCandidates: (rooms = []) => rooms.map((room) => ({ ...room })),
-      selectBestRoom: (rooms = []) =>
-        rooms.find((room) => room && room.price !== null && room.price !== undefined) || null,
-      buildRoomSelectionDiagnostics: (rooms = []) => ({
-        evaluations: rooms.map((room) => ({
-          action: room.price === null ? 'rejected' : 'selected'
-        })),
-        eligibleRooms: rooms.filter((room) => room.price !== null && room.price !== undefined)
-      }),
-      isPersistableRoomCandidate: () => true
-    })
+    installMock(
+      '../src/scraper/room-logic',
+      state.useRealRoomRules
+        ? require('../src/scraper/room-logic')
+        : {
+            mergeRoomCandidates: (rooms = []) => rooms.map((room) => ({ ...room })),
+            selectBestRoom: (rooms = []) =>
+              rooms.find((room) => room && room.price !== null && room.price !== undefined) || null,
+            buildRoomSelectionDiagnostics: (rooms = []) => ({
+              evaluations: rooms.map((room) => ({
+                action: room.price === null ? 'rejected' : 'selected'
+              })),
+              eligibleRooms: rooms.filter((room) => room.price !== null && room.price !== undefined)
+            }),
+            isPersistableRoomCandidate: () => true
+          }
+    )
   );
   mockedPaths.push(
     installMock('../src/scraper/api-replay', {
@@ -321,6 +326,52 @@ test('an unavailable notice cannot complete a capture with visible outstanding o
       assert.equal(result.page_snapshot.raw_capture_complete, false);
     }
   );
+});
+
+test('browser-first preserves a corrected room across templates and never caches an unresolved three-person rate as complete', async () => {
+  const { normalizeRoomCandidate, selectMatchingRooms } = require('../src/scraper/room-logic');
+  const twin = { room_count: 3, room_type: '双床房' };
+  const family = { ...twin, room_type: '家庭房' };
+  for (const [bed, source, complete, review = false] of [
+    ['1张双人床 及 1张单人床', 'sale', true],
+    ['', 'sale', false],
+    ['1张双人床 及 1张单人床', 'physical', false],
+    ['1张双人床 及 1张单人床', 'sale', false, true]
+  ]) {
+    const room = normalizeRoomCandidate({
+      title: '精品双床房',
+      bed_summary: bed,
+      occupancy: 3,
+      occupancy_source: source,
+      ...(review
+        ? { dom_verification: { status: 'unverified', requires_occupancy_review: true } }
+        : {}),
+      price: 358
+    });
+    await withScraper(
+      {
+        useRealRoomRules: true,
+        edgeRoom: room,
+        edgeCaptureExtra: { selectedRoom: null, captureComplete: true, rawCaptureComplete: true }
+      },
+      async (scrape) => {
+        const result = await scrape('https://example.invalid/hotels/detail/?hotelId=480053', twin, {
+          captureStrategy: 'browser_first',
+          autoEdge: true,
+          perf: createPerfRecorder([])
+        });
+        assert.equal(result.eligible_rooms.length, 0);
+        assert.equal(result.raw_room_candidates.length, 1);
+        assert.equal(result.page_snapshot.review_required, review);
+        assert.equal(result.page_snapshot.raw_capture_complete, complete);
+        assert.equal(result.page_snapshot.capture_complete, Boolean(bed));
+        assert.equal(
+          selectMatchingRooms(result.raw_room_candidates, family).length,
+          Number(complete)
+        );
+      }
+    );
+  }
 });
 
 test('captureStrategy parallel_edge starts HTML and Edge work in parallel', async () => {

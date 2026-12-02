@@ -4,6 +4,58 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
+test('a crash keeps full wall time and measures activity only during observed attempts', (t) => {
+  const { TaskCheckpoint } = require('../src/task-checkpoint');
+  const { createTaskMetrics } = require('../src/capture-observability');
+  const { finishDesktopCaptureTiming } = require('../../src/main/ai/capture-timing');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'batch-timing-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let time = 1000;
+  t.mock.method(Date, 'now', () => time);
+  const summary = (metrics) => metrics.finish({ batchMode: true, items: [] });
+  const first = new TaskCheckpoint(dir, 'batch', {});
+  const fresh = createTaskMetrics();
+  first.beginBatch({ hotelInputs: [] });
+  time += 100;
+  assert.equal(summary(fresh).performance.activeMs, 100);
+  first.endRun(); // The running manifest survives, without a known pause time.
+  time += 1800000;
+  const attemptStartedAtMs = time;
+  time += 15; // Desktop task preparation before the collector restores the manifest.
+  const resumed = new TaskCheckpoint(dir, 'batch', {}, true, { attemptStartedAtMs });
+  const metrics = createTaskMetrics();
+  metrics.restoreCheckpoint(resumed);
+  resumed.beginBatch({ hotelInputs: [] });
+  time += 85;
+  const run = summary(metrics);
+  assert.equal(run.performance.startedAtMs, 1000);
+  assert.equal(run.performance.totalMs, 1800200);
+  assert.equal(run.performance.unmeasuredMs, 1800100);
+  assert.equal(run.performance.pausedMs, 0);
+  assert.equal(run.performance.activeMs, 100);
+  assert.equal(run.performance.checkpointPauseInterval, null);
+  const desktop = finishDesktopCaptureTiming(
+    run,
+    attemptStartedAtMs,
+    [[attemptStartedAtMs, attemptStartedAtMs + 10]],
+    time + 5
+  );
+  assert.equal(desktop.performance.activeMs, 95);
+
+  resumed.pause();
+  resumed.endRun();
+  time += 250;
+  const afterPause = new TaskCheckpoint(dir, 'batch', {}, true);
+  const next = createTaskMetrics();
+  next.restoreCheckpoint(afterPause);
+  time += 40;
+  const measured = summary(next).performance;
+  assert.equal(measured.unmeasuredMs, 1800100);
+  assert.equal(measured.pausedMs, 250);
+  assert.equal(measured.activeMs, 140);
+  assert.equal(measured.totalMs, 1800490);
+});
+
 function installMock(modulePath, exports) {
   const resolvedPath = require.resolve(modulePath);
   require.cache[resolvedPath] = {

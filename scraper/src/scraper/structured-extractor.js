@@ -11,6 +11,7 @@ const {
   buildUrlOverridesFromTemplate
 } = require('../ctrip-url');
 const { normalizeRoomCandidate, mergeRoomCandidates } = require('./room-logic');
+const { readOccupancyClaims } = require('./occupancy-claims');
 const {
   inferOccupancy,
   extractRelevantPricesFromSnippet,
@@ -87,28 +88,14 @@ function unwrapPriceValue(value) {
   return null;
 }
 
-function extractOccupancyFromTagCollection(tags) {
-  if (!Array.isArray(tags)) {
-    return null;
-  }
-
-  for (const tag of tags) {
-    const occupancy = pickFirst(
-      toNumber(extractFirstMatch(tag && tag.tagTitle, /(\d)人入住/)),
-      toNumber(extractFirstMatch(tag && tag.title, /(\d)人入住/)),
-      toNumber(extractFirstMatch(tag && tag.name, /(\d)人入住/)),
-      toNumber(extractFirstMatch(tag && tag.text, /(\d)人入住/)),
-      toNumber(extractFirstMatch(tag && tag.content, /(\d)人入住/))
-    );
-    if (occupancy !== null) {
-      return occupancy;
-    }
-  }
-
-  return null;
+function readRecordClaims(record) {
+  const tags = [record?.tagInfoList, record?.tags].filter(Array.isArray).flat();
+  return readOccupancyClaims(
+    tags.flatMap((tag) => [tag?.tagTitle, tag?.title, tag?.name, tag?.text, tag?.content])
+  );
 }
 
-function extractStructuredRecordOccupancy(record) {
+function extractStructuredRecordOccupancy(record, claims = readRecordClaims(record)) {
   if (!record || typeof record !== 'object') {
     return null;
   }
@@ -118,13 +105,39 @@ function extractStructuredRecordOccupancy(record) {
     toNumber(record.guestCount),
     toNumber(record.guestNum),
     toNumber(record.occupancy),
-    extractOccupancyFromTagCollection(record.tagInfoList),
-    extractOccupancyFromTagCollection(record.tags),
+    claims.allowed.length === 1 ? claims.allowed[0] : null,
     toNumber(record.person),
     toNumber(record.adultCount),
     toNumber(record.capacity),
     toNumber(record.maxPerson)
   );
+}
+
+// A physical-room capacity or a title estimate is not a promise for this rate.
+function readRoomOccupancy(sale, sub, physical, title, snippet) {
+  const saleClaims = readRecordClaims(sale);
+  const subClaims = readRecordClaims(sub);
+  const saleCount = extractStructuredRecordOccupancy(sale, saleClaims);
+  const subCount = extractStructuredRecordOccupancy(sub, subClaims);
+  const allowed = new Set(
+    [saleCount, subCount, ...saleClaims.allowed, ...subClaims.allowed].filter((n) => n > 0)
+  );
+  const denied = [...new Set([...saleClaims.denied, ...subClaims.denied])];
+  if (allowed.size > 1 || denied.some((n) => allowed.has(n))) {
+    return { occupancy: null, occupancy_source: 'conflict' };
+  }
+  const physicalCount = extractStructuredRecordOccupancy(physical);
+  return {
+    occupancy: saleCount || subCount || physicalCount || inferOccupancy(title, snippet),
+    occupancy_source: saleCount
+      ? 'sale'
+      : subCount
+        ? 'sub'
+        : physicalCount
+          ? 'physical'
+          : 'inferred',
+    ...(denied.length ? { occupancy_exclusions: denied } : {})
+  };
 }
 
 function extractPriceEvidence(record = {}) {
@@ -399,12 +412,7 @@ function buildCandidateFromRoomMapping(physicalRoom, saleRoom, subRoom, source, 
   return normalizeRoomCandidate({
     title,
     text: snippet,
-    occupancy: pickFirst(
-      extractStructuredRecordOccupancy(saleRoom),
-      extractStructuredRecordOccupancy(subRoom),
-      extractStructuredRecordOccupancy(physicalRoom),
-      inferOccupancy(title, snippet)
-    ),
+    ...readRoomOccupancy(saleRoom, subRoom, physicalRoom, title, snippet),
     prices: effectivePrices,
     price: effectivePrices.length > 0 ? effectivePrices[0] : null,
     total_price: totalPrice,
@@ -623,11 +631,15 @@ function buildRoomCandidateFromRecord(record, source = '') {
   const windowInfo = record && record.windowInfo ? record.windowInfo : null;
   const windowStatus = windowInfo && windowInfo.title ? normalizeText(windowInfo.title) : '';
   const totalPrice = priceEvidence.explicit_total;
+  const isSaleRecord = Boolean(
+    record.saleRoomId ||
+    (record.id && record.physicalRoomId && String(record.id) !== String(record.physicalRoomId))
+  );
 
   return normalizeRoomCandidate({
     title,
     text: snippet,
-    occupancy: pickFirst(extractStructuredRecordOccupancy(record), inferOccupancy(title, snippet)),
+    ...readRoomOccupancy(isSaleRecord ? record : null, null, record, title, snippet),
     prices: effectivePrices,
     price: effectivePrices[0] ?? null,
     total_price: totalPrice,
@@ -780,6 +792,7 @@ module.exports = {
   formatCompactDate,
   extractPriceEvidence,
   extractStructuredRecordOccupancy,
+  readRoomOccupancy,
   isFoldedRoomRecord,
   isFullRoomSaleRecord,
   isMappedPriceLocked,

@@ -1,12 +1,16 @@
 const path = require('path');
+const fs = require('fs');
 const { appendHotelsToStore, getCompareAppStorePath } = require('../compare-app-bridge');
 const { removeHotelGroupsFromStore } = require('../compare-app/hotel-merge');
 const { buildRunSummary, writeLatestRunFile } = require('./run-summary');
-const { normalizeText, readJsonFile } = require('../utils');
+const { normalizeText, reportDigest } = require('../utils');
 
 function applyReviewedOutput(outputPath, latestRunPath, startedAt, options = {}) {
   const resolvedOutputPath = path.resolve(outputPath);
-  const outputPayload = readJsonFile(resolvedOutputPath, null);
+  const bytes = fs.existsSync(resolvedOutputPath) ? fs.readFileSync(resolvedOutputPath) : null;
+  if (options.expectedDigest && (!bytes || reportDigest(bytes) !== options.expectedDigest))
+    throw new Error('采集报告已发生变化，请重新采集该酒店。');
+  const outputPayload = bytes && JSON.parse(bytes.toString('utf8'));
 
   if (!outputPayload || typeof outputPayload !== 'object') {
     throw new Error(`未找到可回写的输出文件：${resolvedOutputPath}`);

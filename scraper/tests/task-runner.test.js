@@ -3085,13 +3085,14 @@ test('batch pipeline caps Ctrip scrapes and AMap transit at three', async () => 
       result.items.map((item) => item.index),
       [1, 2, 3, 4, 5, 6, 7, 8]
     );
-    const lastScrapeEndIndex = Math.max(
-      ...order
-        .map((entry, index) => (entry.startsWith('scrape-end:') ? index : -1))
-        .filter((index) => index >= 0)
-    );
+    const firstTransitStartIndex = order.findIndex((entry) => entry.startsWith('transit-start:'));
     const firstTransitEndIndex = order.findIndex((entry) => entry.startsWith('transit-end:'));
-    assert.ok(firstTransitEndIndex > lastScrapeEndIndex);
+    const duringTransit = order.slice(firstTransitStartIndex + 1, firstTransitEndIndex);
+    assert.ok(duringTransit.some((entry) => entry.startsWith('scrape-start:')));
+    assert.ok(
+      order.slice(0, firstTransitEndIndex).filter((entry) => entry.startsWith('scrape-start:'))
+        .length <= 6
+    );
   } finally {
     clearModules([taskRunnerPath, ...mockedPaths]);
     fs.rmSync(tempDir, { recursive: true, force: true });

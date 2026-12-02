@@ -2028,6 +2028,102 @@ test('retrying a paused task opens manual confirmation only when required', asyn
   }
 });
 
+test('desktop reopen offers the saved batch only in its data folder and resumes on request', async () => {
+  const url = 'https://hotels.ctrip.com/hotels/list?city=2';
+  const { elements } = installAiAssistantDom(url);
+  const { module, state } = await loadAiAssistantModules();
+  const data = new Map();
+  window.localStorage = {
+    get length() {
+      return data.size;
+    },
+    key: (i) => [...data.keys()][i],
+    getItem: (key) => data.get(key) ?? null,
+    setItem: (key, value) => data.set(key, value),
+    removeItem: (key) => data.delete(key)
+  };
+  let folder = 'folder-1',
+    eventHandler;
+  const dispatched = [];
+  window.electronAPI.getDataPath = async () => folder;
+  window.electronAPI.ai.onTaskEvent = (fn) => {
+    eventHandler = fn;
+    return () => {};
+  };
+  window.electronAPI.ai.startTask = async (payload) => {
+    dispatched.push(payload);
+    if (dispatched.length === 1) return new Promise(() => {});
+    return { success: true, collectResult: { status: 'completed' } };
+  };
+  state.templates = [{ id: 'tpl-1', name: '三人模板' }];
+  state.settings = { amapApiKey: 'local-secret-for-this-test' };
+  state.aiTemplatePickerBound = true;
+  state.aiAssistantInitialized = false;
+  state.aiTaskInProgress = false;
+  state.aiTaskQueue = [];
+  await module.openAiAssistant();
+  elements.get('aiTemplateSelect').value = 'tpl-1';
+  await module.enqueueAiCollectTask();
+  eventHandler({
+    type: 'task:checkpoint-ready',
+    taskId: 'run-1',
+    details: { resumeTaskId: 'run-1' }
+  });
+  assert.equal(data.size, 1);
+  assert.doesNotMatch([...data.values()][0], /local-secret-for-this-test/);
+  state.aiTaskQueue = [];
+  state.aiTaskInProgress = false;
+  folder = 'folder-2';
+  await module.openAiAssistant();
+  assert.equal(state.aiTaskQueue.length, 0);
+  folder = 'folder-1';
+  await module.openAiAssistant();
+  assert.equal(state.aiTaskQueue.length, 1);
+  assert.equal(state.aiTaskQueue[0].status, 'paused');
+  assert.equal(dispatched.length, 1);
+  module.retryAiQueueTask(state.aiTaskQueue[0].id);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(dispatched[1].resumeTaskId, 'run-1');
+  assert.equal(dispatched[1].confirmLoginRecovery, undefined);
+  assert.equal(data.size, 0);
+  state.aiTaskQueue = [];
+
+  // Refresh can pause before the ordinary batch emits its first checkpoint event.
+  window.electronAPI.ai.refreshHotelData = async () => ({
+    collectResult: {
+      status: 'paused',
+      resumeTaskId: 'refresh-1',
+      accessIssue: { requiresUserAction: true }
+    }
+  });
+  const { actions } = await loadAiAssistantModules();
+  const previousReload = actions.reloadAllData;
+  const previousFilter = actions.updateTemplateFilter;
+  const previousRender = actions.renderHotelList;
+  try {
+    actions.reloadAllData = async () => {};
+    actions.updateTemplateFilter = actions.renderHotelList = () => {};
+    await module.enqueueRefreshHotelDataTask();
+    await new Promise((resolve) => setImmediate(resolve));
+    state.aiTaskQueue = [];
+    await module.openAiAssistant();
+    assert.equal(state.aiTaskQueue[0].taskKind, 'refresh-data');
+    assert.equal(state.aiTaskQueue[0].resumeTaskId, 'refresh-1');
+    assert.equal(state.aiTaskQueue[0].console.collectResult.accessIssue.requiresUserAction, true);
+    module.clearAiTaskQueue();
+    assert.equal(data.size, 0);
+  } finally {
+    for (const [key, original] of Object.entries({
+      reloadAllData: previousReload,
+      updateTemplateFilter: previousFilter,
+      renderHotelList: previousRender
+    })) {
+      if (original) actions[key] = original;
+      else delete actions[key];
+    }
+  }
+});
+
 test('AI collect task auto-detects Ctrip URL inside mixed text as URL input', async () => {
   const inputUrl =
     '请采集 https://hotels.ctrip.com/hotels/detail/?hotelId=1001&checkIn=2026-06-01 外滩';

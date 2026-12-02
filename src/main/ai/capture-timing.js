@@ -29,6 +29,7 @@ function finishDesktopCaptureTiming(result, startedAt, manualWaitIntervals = [],
       activeMs: Math.max(
         0,
         totalMs -
+          Number(previous.unmeasuredMs || 0) -
           manualMs -
           Number(previous.pausedMs || 0) +
           overlapMs -

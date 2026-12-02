@@ -206,6 +206,7 @@ function buildBatchItems(childResults = [], failedItems = []) {
       roomPrices: Array.isArray(result.roomPrices) ? result.roomPrices : [],
       pageSnapshot: result.pageSnapshot || null,
       outputPath: result.outputPath || '',
+      outputDigest: result.outputDigest || '',
       writeResult: result.writeResult || null,
       postFilter: result.postFilter || null,
       error: result.error || ''

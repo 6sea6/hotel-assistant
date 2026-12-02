@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const { createHash } = require('crypto');
 
 function parseArgs(argv) {
   const args = {};
@@ -41,6 +42,10 @@ function readJsonFile(filePath, fallback = null) {
     return fallback;
   }
   return JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+}
+
+function reportDigest(bytes) {
+  return createHash('sha256').update(bytes).digest('hex');
 }
 
 function writeJsonFile(filePath, content, options = {}) {
@@ -87,7 +92,13 @@ async function writeJsonFileAsync(filePath, content, options = {}) {
         `[writeJsonFileAsync] ${filePath} is ${(bytes / 1024).toFixed(1)}KB, exceeds ${(options.maxBytesWarning / 1024).toFixed(1)}KB warning threshold`
       );
     }
-    return { bytes, stringifyMs, writeMs, totalMs: stringifyMs + writeMs };
+    return {
+      bytes,
+      stringifyMs,
+      writeMs,
+      totalMs: stringifyMs + writeMs,
+      ...(options.digest && { digest: reportDigest(json) })
+    };
   }
 
   return null;
@@ -413,6 +424,7 @@ function compactCliResult(result) {
 }
 
 module.exports = {
+  reportDigest,
   cleanupOutputArtifacts,
   compactCliResult,
   createTimestampId,

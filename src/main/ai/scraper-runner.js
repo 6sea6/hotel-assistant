@@ -123,6 +123,7 @@ async function runCollectTask(scraperPath, input, workDir, context, options = {}
   const abortOnLoginRequired = Boolean(options.abortOnLoginRequired);
   let loginRequiredEvent = null;
   let pauseDetails = null;
+  let readyCheckpointId = '';
   let signal = context.signal;
   let cleanup = () => {};
   let onEvent = context.onEvent;
@@ -146,6 +147,8 @@ async function runCollectTask(scraperPath, input, workDir, context, options = {}
     }
 
     onEvent = (event) => {
+      if (event?.type === 'task:checkpoint-ready')
+        readyCheckpointId = event.details?.resumeTaskId || '';
       if (event?.type === 'task:paused') pauseDetails = event.details;
       if (!loginRequiredEvent && isHardLoginRequiredEvent(event)) {
         loginRequiredEvent = event;
@@ -167,6 +170,7 @@ async function runCollectTask(scraperPath, input, workDir, context, options = {}
     return await runHotelImportTask(buildScraperArgs(input, workDir), {
       workingDirectory: workDir,
       taskId: context.taskId,
+      attemptStartedAtMs: options.attemptStartedAtMs,
       signal,
       onEvent,
       perfLogEnabled: Boolean(input.enableCollectPerfLog),
@@ -182,7 +186,11 @@ async function runCollectTask(scraperPath, input, workDir, context, options = {}
         resumeTaskId: error.resumeTaskId || pauseDetails?.resumeTaskId || input.resumeTaskId || '',
         error: error.message
       };
-    if (loginRequiredEvent) return buildLoginInterruptedCollectResult(loginRequiredEvent);
+    if (loginRequiredEvent)
+      return {
+        ...buildLoginInterruptedCollectResult(loginRequiredEvent),
+        resumeTaskId: readyCheckpointId || input.resumeTaskId || ''
+      };
     throw error;
   } finally {
     cleanup();
@@ -201,6 +209,7 @@ async function runApplyTask(scraperPath, outputPath, workDir, context, options =
   if (options.deleteFilteredGroup) {
     args['delete-filtered-group'] = true;
   }
+  if (options.outputDigest) args['expected-output-digest'] = options.outputDigest;
 
   return runHotelImportTask(args, {
     workingDirectory: workDir,
@@ -252,6 +261,7 @@ async function applyBatchItemOutputs(scraperPath, collectResult, workDir, contex
     await createWriteRollbackSnapshot(scraperPath, rollbackState);
     const applyResult = await runApplyTask(scraperPath, item.outputPath, workDir, context, {
       latestRunPath: path.join(workDir, 'output', 'apply-latest-run.json'),
+      outputDigest: item.outputDigest,
       deleteFilteredGroup: Boolean(writeSafety.deleteFilteredGroup)
     });
     assertNotCancelled(context.signal);
@@ -260,7 +270,9 @@ async function applyBatchItemOutputs(scraperPath, collectResult, workDir, contex
       markCheckpointWritten(
         path.join(workDir, 'output', 'task-progress'),
         item.checkpointId,
-        item.checkpointKey
+        item.checkpointKey,
+        applyResult.compareAppStorePath,
+        item.outputDigest
       );
     }
     itemResults.push({
@@ -333,6 +345,7 @@ async function collectAndWriteCtripHotel(input, context = {}) {
           };
       }
       let collectResult = await runCollectTask(scraperPath, input, workDir, context, {
+        attemptStartedAtMs: desktopStartedAt,
         abortOnLoginRequired: true
       });
       assertNotCancelled(context.signal);
@@ -419,9 +432,23 @@ async function collectAndWriteCtripHotel(input, context = {}) {
         emitScraperEvent(context, 'scrape:retry', '正在使用新的携程登录态重新采集酒店页面');
 
         const previousCollectResult = collectResult;
-        collectResult = await runCollectTask(scraperPath, input, workDir, context, {
-          abortOnLoginRequired: true
-        });
+        const retryCheckpoint = previousCollectResult.abortedForLoginRequired
+          ? previousCollectResult.resumeTaskId
+          : '';
+        const retryContext =
+          !retryCheckpoint && context.taskId
+            ? { ...context, taskId: context.taskId + '-retry' }
+            : context;
+        collectResult = await runCollectTask(
+          scraperPath,
+          { ...input, resumeTaskId: retryCheckpoint },
+          workDir,
+          retryContext,
+          {
+            abortOnLoginRequired: true,
+            attemptStartedAtMs: desktopStartedAt
+          }
+        );
         assertNotCancelled(context.signal);
         collectResult.loginRetry = buildLoginRetrySummary(previousCollectResult, retryNeed);
       }

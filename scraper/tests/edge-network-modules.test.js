@@ -160,6 +160,86 @@ test('response parser applies a global body read budget before non-room response
   assert.equal(stats.responseParseStoppedReason, 'response_body_read_budget');
 });
 
+test('final parsing skips ancillary bodies only while the verified room inventory still applies', async () => {
+  const inventory = {
+    roomCount: 1,
+    roomList: [{ key: '1', subRoomList: [{ skey: '1' }] }],
+    physicRoomMap: { 1: { id: 1, name: '标准双床房', bedInfo: { title: '2张单人床' } } },
+    saleRoomMap: { 1: { id: 1, averagePrice: 358, guestCount: 2 } }
+  };
+  const roomUrl = 'https://m.ctrip.com/restapi/soa2/1/getHotelRoomList';
+  const noticeUrl = 'https://telemetry.example.test/notifications/1';
+  for (const scenario of [
+    'complete',
+    'dom-incomplete',
+    'template-changed',
+    'new-page',
+    'unread',
+    'access'
+  ]) {
+    const cache = (data) => ({
+      url: roomUrl,
+      status: 200,
+      cachedBodyResult: { body: JSON.stringify({ data }) }
+    });
+    const requestMeta = new Map([['room', cache(inventory)]]);
+    const read = [];
+    const context = {
+      requestMeta,
+      template: { room_count: 2, room_type: '双床房' },
+      roomBlocks: [],
+      processedRequestIds: new Set(),
+      spiderErrorCodes: new Set(),
+      sessionId: 'fixture',
+      connection: {
+        async send(_method, { requestId }) {
+          read.push(requestId);
+          if (requestId === 'pending') return { body: '' };
+          return {
+            body: JSON.stringify({
+              data:
+                scenario === 'access' && requestId === 'business'
+                  ? { htlSpiderActionErrorCode: 203 }
+                  : {}
+            })
+          };
+        }
+      }
+    };
+    const previousPageCoverage = await parseEdgeNetworkResponses({ ...context, incremental: true });
+    assert.ok(previousPageCoverage.captureComplete && previousPageCoverage.fastPathComplete);
+    if (scenario === 'dom-incomplete') previousPageCoverage.captureComplete = false;
+    if (scenario === 'template-changed') context.template = { room_count: 3 };
+    if (scenario === 'new-page') requestMeta.set('late', cache({ ...inventory, hasMore: true }));
+    if (scenario === 'unread') requestMeta.set('pending', { url: roomUrl, status: 200 });
+    requestMeta.set('notice', { url: noticeUrl, mimeType: 'application/json', status: 200 });
+    // Even if the previous room/DOM totals agree, these bodies can carry useful
+    // fallback data or an access decision. HTTP failures must remain observable.
+    requestMeta.set('business', {
+      url: 'https://m.ctrip.com/restapi/soa2/1/getDetail',
+      status: 200
+    });
+    requestMeta.set('unknown', { url: 'https://example.test/product-data', status: 200 });
+    requestMeta.set('failed', { url: noticeUrl, status: 403 });
+    const result = await parseEdgeNetworkResponses({ ...context, previousPageCoverage });
+    const skipNotice = scenario === 'complete' || scenario === 'access';
+    assert.equal(read.includes('notice'), !skipNotice, scenario);
+    assert.equal(result.skippedAncillaryResponseCount, Number(skipNotice), scenario);
+    for (const id of ['business', 'unknown', 'failed'])
+      assert.ok(read.includes(id), scenario + ': ' + id);
+    if (scenario === 'access') assert.ok(context.spiderErrorCodes.has(203));
+    if (['unread', 'new-page', 'access'].includes(scenario))
+      assert.equal(result.targetComplete, false, scenario);
+    if (scenario === 'complete') {
+      assert.equal(result.fastPathComplete, true);
+      assert.deepEqual(
+        context.roomBlocks.map((room) => room.price),
+        [358]
+      );
+    }
+  }
+});
+
 test('login detection identifies Ctrip login prompts without matching normal room text', () => {
   assert.equal(detectCtripLoginPromptFromText('扫码登录 手机号登录 登录后查看低价').detected, true);
   assert.equal(

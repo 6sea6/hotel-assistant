@@ -1,7 +1,11 @@
 const { buildRoomSelectionDiagnostics, selectBestRoom } = require('./scraper/room-logic');
 const path = require('path');
 const { getCtripAccessController } = require('./ctrip-access-controller');
-const { captureKey, rawCaptureKey, isRawCaptureComplete } = require('./task-capture-cache');
+const {
+  detailCheckpointKey,
+  rawCaptureKey,
+  isRawCaptureComplete
+} = require('./task-capture-cache');
 const { DEFAULT_AMAP_KEY } = require('./constants');
 const { scrapeCtripHotel } = require('./ctrip-scraper');
 const { getCompareAppStorePath } = require('./compare-app-bridge');
@@ -95,7 +99,11 @@ class SingleDetailRunner {
     } = context;
     const { itemTemplate, itemPerf, performance } = prepared;
 
-    const checkpointKey = captureKey(itemTemplate.ctrip_url, itemTemplate, 0, compareAppSettings);
+    const checkpointKey = detailCheckpointKey(
+      itemTemplate.ctrip_url,
+      itemTemplate,
+      compareAppSettings
+    );
     prepared.checkpointKey = checkpointKey;
     const restored = context.checkpoint?.get(checkpointKey);
     if (restored) {
@@ -332,6 +340,7 @@ class SingleDetailRunner {
 
     const isFullReport = reportLevel === 'full';
     let outputPayload = null;
+    let outputDigest = '';
     if (!reportDisabled) {
       const buildReportStartedAt = Date.now();
       outputPayload = await itemPerf.runPhase(
@@ -378,8 +387,10 @@ class SingleDetailRunner {
       });
       const measure = await writeJsonFileAsync(outputPath, outputPayload, {
         pretty: isFullReport,
-        measure: true
+        measure: true,
+        digest: Boolean(context.isBatchItem)
       });
+      outputDigest = measure?.digest || '';
       if (measure) {
         performance.reportBytes = measure.bytes;
         performance.reportStringifyMs = measure.stringifyMs;
@@ -401,6 +412,7 @@ class SingleDetailRunner {
       startedAt,
       finishedAt,
       outputPath,
+      outputDigest,
       compareAppStorePath: getCompareAppStorePath(),
       templateName: itemTemplate.template_name,
       templateId: hotelRecord.template_id,

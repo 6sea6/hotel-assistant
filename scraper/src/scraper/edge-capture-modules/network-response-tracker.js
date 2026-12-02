@@ -79,7 +79,7 @@ function createEdgeNetworkResponseTracker({
       return;
     }
 
-    const nextMeta = { url: responseUrl, mimeType: response.mimeType };
+    const nextMeta = { url: responseUrl, mimeType: response.mimeType, status: response.status };
     trackedUrls.add(responseUrl);
     requestMeta.set(requestId, nextMeta);
     if (isRoomListNetworkResponse(responseUrl)) {

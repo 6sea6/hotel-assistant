@@ -7,7 +7,9 @@ const {
 } = require('../utils');
 const {
   deriveRoomTypeFromFallbackSignals,
-  deriveRoomTypeFromStructuredBed
+  deriveRoomTypeFromStructuredBed,
+  getThreePersonBedding,
+  hasConflictingBedWidths
 } = require('./room-type-rules');
 
 function buildRoomDedupeKey(room) {
@@ -62,6 +64,11 @@ function shouldCollectRoomByCancelPolicy(cancelPolicy) {
   return cancelType !== 'non_cancellable' && cancelType !== 'partial_cancellable';
 }
 
+function reviewPriority(room) {
+  if (room?.bed_conflict || room?.dom_verification?.status === 'conflict') return 2;
+  return room?.dom_verification?.requires_occupancy_review ? 1 : 0;
+}
+
 function mergeRoomCandidates(roomBlocks) {
   const grouped = new Map();
   for (const room of roomBlocks) {
@@ -69,8 +76,18 @@ function mergeRoomCandidates(roomBlocks) {
     const existing = grouped.get(key);
     const incomingPrice = toNumber(room.price);
     const existingPrice = toNumber(existing && existing.price);
+    const sameQuote = existing && incomingPrice === existingPrice;
+    const existingReview = reviewPriority(existing);
+    const resolvesSameQuote =
+      sameQuote &&
+      !existingReview &&
+      Number(room.occupancy) === 3 &&
+      threePersonPlanStatus(existing) === 'unresolved' &&
+      threePersonPlanStatus(room) !== 'unresolved';
     if (
       !existing ||
+      (sameQuote && reviewPriority(room) > existingReview) ||
+      resolvesSameQuote ||
       (incomingPrice > 0 &&
         (existingPrice === null || existingPrice <= 0 || incomingPrice < existingPrice))
     ) {
@@ -104,39 +121,44 @@ function extractBedSummary(room) {
   );
 }
 
-function deriveStandardRoomType(room) {
-  const title = normalizeText(room && room.title);
-
-  const bedInfo = tryParseBedInfo(room);
-  if (bedInfo) {
-    return bedInfo;
+function getRoomBedTraits(room) {
+  const title = normalizeText(room?.title);
+  const text = normalizeText(room?.text || room?.raw);
+  let physical;
+  if (text.startsWith('{')) {
+    try {
+      const data = JSON.parse(text);
+      physical = data.physicalRoom || data;
+    } catch {
+      // A truncated JSON snippet is only a fallback for the display classification.
+    }
   }
-
-  const bedSummary = normalizeText(extractBedSummary(room));
-  return deriveRoomTypeFromFallbackSignals({
-    title,
-    bedText: `${title} ${bedSummary}`
-  });
+  const bedTitles = [physical?.bedInfo?.title, physical?.cpxBedInfo?.title, room?.bed_summary]
+    .map(normalizeText)
+    .filter(Boolean);
+  // Generic API labels such as "双床" may be refined by a layout on the same card.
+  const bedTitle =
+    bedTitles.find(
+      (value) => /上下铺|高低床|双层床/.test(value) || getThreePersonBedding(value) !== 'unknown'
+    ) || bedTitles[0];
+  const bedCount = toNumber(physical?.houseTypeInfo?.bedCount);
+  const structuredType = bedTitle && deriveRoomTypeFromStructuredBed({ title, bedTitle, bedCount });
+  const fallback = structuredType ? '' : normalizeText(extractBedSummary(room));
+  const evidence = bedTitle || (!text.startsWith('{') && fallback);
+  return {
+    standard_title:
+      structuredType ||
+      deriveRoomTypeFromFallbackSignals({ title, bedText: `${title} ${fallback}` }),
+    three_person_bedding: bedTitles.some(hasConflictingBedWidths)
+      ? 'unknown'
+      : evidence
+        ? getThreePersonBedding(evidence)
+        : room?.three_person_bedding || 'unknown'
+  };
 }
 
-function tryParseBedInfo(room) {
-  try {
-    const data = JSON.parse((room && room.text) || '{}');
-    const bedInfo = data && data.physicalRoom && data.physicalRoom.bedInfo;
-    if (!bedInfo || !bedInfo.title) return null;
-
-    const title = normalizeText(room && room.title);
-    const bedTitle = normalizeText(bedInfo.title);
-    const bedCount = toNumber(
-      data &&
-        data.physicalRoom &&
-        data.physicalRoom.houseTypeInfo &&
-        data.physicalRoom.houseTypeInfo.bedCount
-    );
-    return deriveRoomTypeFromStructuredBed({ title, bedTitle, bedCount });
-  } catch (e) {
-    return null;
-  }
+function deriveStandardRoomType(room) {
+  return getRoomBedTraits(room).standard_title;
 }
 
 function normalizeRoomCandidate(candidate) {
@@ -144,11 +166,39 @@ function normalizeRoomCandidate(candidate) {
     return candidate;
   }
 
-  const standardTitle = deriveStandardRoomType(candidate);
   return {
     ...candidate,
-    standard_title: standardTitle,
+    ...getRoomBedTraits(candidate),
     original_title: candidate.original_title || candidate.title
+  };
+}
+
+function reconcileCardBedding(room, bedSummary) {
+  if (room.bed_conflict) return { conflict: true, candidate: null };
+  if (hasConflictingBedWidths(bedSummary)) {
+    return {
+      conflict: false,
+      candidate: normalizeRoomCandidate({ ...room, bed_summary: bedSummary })
+    };
+  }
+  if (hasConflictingBedWidths(room.bed_summary)) return { conflict: false, candidate: null };
+  const observed = getThreePersonBedding(bedSummary);
+  if (observed === 'unknown') return { conflict: false, candidate: null };
+  const current = room.three_person_bedding ?? getRoomBedTraits(room).three_person_bedding;
+  if (current !== 'unknown') {
+    const observedType = deriveRoomTypeFromStructuredBed({
+      title: room.title,
+      bedTitle: bedSummary,
+      bedCount: null
+    });
+    const conflict =
+      observed !== current ||
+      Boolean(observedType && room.standard_title && observedType !== room.standard_title);
+    return { conflict, candidate: null };
+  }
+  return {
+    conflict: false,
+    candidate: normalizeRoomCandidate({ ...room, bed_summary: bedSummary })
   };
 }
 
@@ -306,8 +356,37 @@ function isEffectivelyWindowed(windowStatus) {
   return true;
 }
 
+function isThreePersonBeddingEligible(room) {
+  return (
+    (room?.three_person_bedding ?? getRoomBedTraits(room).three_person_bedding) === 'supported'
+  );
+}
+
+function threePersonPlanStatus(room, options = {}) {
+  if (room?.occupancy_source === 'conflict') return 'unresolved';
+  if (room?.bed_conflict) return 'unresolved';
+  const occupancy = Number(room?.occupancy);
+  const bedding = room?.three_person_bedding ?? getRoomBedTraits(room).three_person_bedding;
+  const allowFour = Boolean(options.includeFourPersonRoomsForThreePersonTemplate);
+  const eligibleStatus = room?.dom_verification?.requires_occupancy_review
+    ? 'unresolved'
+    : 'eligible';
+  const declared = ['sale', 'sub', 'dom'].includes(room?.occupancy_source);
+  if (declared && occupancy > 0) {
+    if (occupancy === 4) return allowFour ? eligibleStatus : 'excluded';
+    if (occupancy !== 3 || room.occupancy_exclusions?.includes(3)) return 'excluded';
+    if (bedding === 'supported') return eligibleStatus;
+    if (bedding === 'unsupported') return 'excluded';
+    return 'unresolved';
+  }
+  return !allowFour && (bedding === 'unsupported' || room?.occupancy_exclusions?.includes(3))
+    ? 'excluded'
+    : 'unresolved';
+}
+
 function isAllowedOccupancy(room, desiredOccupancy, options = {}) {
   const occupancy = Number(room && room.occupancy) || 0;
+  if (desiredOccupancy === 3) return threePersonPlanStatus(room, options) === 'eligible';
   if (occupancy < desiredOccupancy) {
     return false;
   }
@@ -321,19 +400,16 @@ function isAllowedOccupancy(room, desiredOccupancy, options = {}) {
   ) {
     return true;
   }
-  if (
-    desiredOccupancy === 3 &&
-    occupancy === 4 &&
-    Boolean(options.includeFourPersonRoomsForThreePersonTemplate)
-  ) {
-    return true;
-  }
   return false;
 }
 
 const REJECT_REASON_TEXT = {
+  bed_conflict: '房卡与接口的床位证据冲突。',
+  three_person_bedding: '床位组合不符合三人要求。',
+  three_person_bedding_unknown: '缺少可核实的三人床位组合。',
   partial_match: '页面或接口标记为部分匹配，不能作为完全符合查询的方案。',
   dom_conflict: '方案的接口与可见页面证据冲突，待人工复核。',
+  ambiguous_occupancy: '无法唯一对应房卡报价与售卖方案，三人资格待核对。',
   missing_standard_room_type: '房型名称无法标准化，无法匹配模板房型规则。',
   price_missing_or_locked: '价格缺失或需要登录/解锁后才显示价格。',
   no_effective_window: '房型窗户信息不符合当前筛选规则。',
@@ -346,6 +422,7 @@ const REJECT_REASON_TEXT = {
 
 function isEligibleMatchEvidence(room) {
   return (
+    !room.bed_conflict &&
     room.match_details?.status !== 'partial' &&
     room.dom_verification?.evidence?.matchStatus !== 'partial' &&
     room.match_details?.partition !== 'compensatedRooms.roomList' &&
@@ -379,6 +456,7 @@ function createRoomEvaluation(room, template, options, seen) {
     evidenceFields
   });
 
+  if (room.bed_conflict) return reject('bed_conflict', 'rejected', ['bed_summary', 'bed_conflict']);
   if (room.dom_verification?.status === 'conflict') {
     return reject('dom_conflict', 'rejected', ['dom_verification']);
   }
@@ -396,6 +474,24 @@ function createRoomEvaluation(room, template, options, seen) {
     return reject('no_effective_window', 'rejected', ['windowStatus']);
   }
   if (!isAllowedOccupancy(room, desiredOccupancy, options)) {
+    if (
+      desiredOccupancy === 3 &&
+      room.dom_verification?.requires_occupancy_review &&
+      threePersonPlanStatus(room, options) === 'unresolved'
+    ) {
+      return reject('ambiguous_occupancy', 'rejected', ['dom_verification', 'occupancy']);
+    }
+    if (
+      desiredOccupancy === 3 &&
+      Number(room.occupancy) === 3 &&
+      !isThreePersonBeddingEligible(room)
+    ) {
+      const code =
+        room.three_person_bedding === 'unsupported'
+          ? 'three_person_bedding'
+          : 'three_person_bedding_unknown';
+      return reject(code, 'rejected', ['three_person_bedding', 'occupancy']);
+    }
     return reject('occupancy_mismatch', 'rejected', ['occupancy', 'room_count']);
   }
   if (!doesRoomTypeStrictlyMatch(room, template)) {
@@ -459,8 +555,11 @@ module.exports = {
   deriveStandardRoomType,
   doesRoomTypeStrictlyMatch,
   isAllowedOccupancy,
+  isThreePersonBeddingEligible,
+  threePersonPlanStatus,
   mergeRoomCandidates,
   normalizeRoomCandidate,
+  reconcileCardBedding,
   isPersistableRoomCandidate,
   rankRoomMatch,
   selectBestRoom,

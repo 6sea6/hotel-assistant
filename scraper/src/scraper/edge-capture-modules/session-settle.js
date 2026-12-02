@@ -607,7 +607,7 @@ async function settleRoomListInEdgeSession(connection, sessionId, options = {}) 
       phase: 'edge_settle_initial_expand',
       body: `
         const before = collectStats();
-        await waitForDomIdle(180, 800);
+        await waitForDomIdle(180, 3500, { requireRoomContent: true });
         const clickStats = clickExpandButtons({ allowGenericFallback: false });
         const initialExpandFastPathCount = clickStats.clickedCount === 0 ? 1 : 0;
         if (clickStats.clickedCount > 0) {

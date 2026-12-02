@@ -59,19 +59,23 @@ test(
     const session = require('../src/scraper/edge-capture-modules/edge-target-session');
     const target = require('../src/scraper/edge-capture-modules/edge-target-capture');
     const dom = require('../src/scraper/edge-capture-modules/edge-dom-extract');
-    const cdp = require('../src/scraper/cdp-utils');
     const modulePath = require.resolve('../src/scraper/edge-capture-modules/network-capture');
     const saved = require.cache[modulePath];
     t.after(() => {
       if (saved) require.cache[modulePath] = saved;
       else delete require.cache[modulePath];
     });
-    let finalLoader;
+    let finalLoader, snapshot;
     const connection = {
-      send: async (method) =>
-        method === 'Page.getFrameTree'
-          ? { frameTree: { frame: { id: 'main', loaderId: finalLoader } } }
-          : {}
+      async send(method) {
+        if (method === 'Page.getFrameTree')
+          return { frameTree: { frame: { id: 'main', loaderId: finalLoader } } };
+        if (method === 'Runtime.evaluate') {
+          if (snapshot instanceof Error) throw snapshot;
+          return { result: { value: snapshot } };
+        }
+        return {};
+      }
     };
     t.mock.method(session, 'getEdgeWebSocket', () => ({}));
     t.mock.method(session, 'connectEdgeDebugger', async () => ({ connection }));
@@ -85,11 +89,6 @@ test(
       bookingUnavailable: true,
       bookingUnavailableReason: '已售罄'
     }));
-    let snapshot;
-    t.mock.method(cdp, 'evaluateInSession', async () => {
-      if (snapshot instanceof Error) throw snapshot;
-      return snapshot;
-    });
     delete require.cache[modulePath];
     const { captureRoomCandidatesWithEdge } = require(modulePath);
     for ([snapshot, finalLoader] of [
@@ -102,6 +101,72 @@ test(
       const verified = snapshot.url === url && finalLoader === 'initial';
       assert.equal(result.bookingUnavailable, verified, result.error);
       if (!verified) assert.equal(result.bookingUnavailableReason, '');
+    }
+  }
+);
+
+test(
+  'a room-settle timeout checks the current page once for a late login or challenge',
+  {
+    skip: process.platform !== 'win32'
+  },
+  async (t) => {
+    const session = require('../src/scraper/edge-capture-modules/edge-target-session');
+    const { CtripAccessController } = require('../src/ctrip-access-controller');
+    const modulePath = require.resolve('../src/scraper/edge-capture-modules/network-capture');
+    const saved = require.cache[modulePath];
+    t.after(() => {
+      if (saved) require.cache[modulePath] = saved;
+      else delete require.cache[modulePath];
+    });
+    const url = 'https://hotels.ctrip.com/hotels/detail/?hotelId=480053';
+    const timeout = new Error(
+      'Error: Room settle timeout: content or loading state did not stabilize'
+    );
+    let lateText, timedOut, checks, navigations;
+    const connection = {
+      addListener: () => () => {},
+      async send(method, { expression } = {}) {
+        if (method === 'Page.navigate') {
+          navigations += 1;
+          return { frameId: 'main', loaderId: 'current' };
+        }
+        if (method !== 'Runtime.evaluate') return {};
+        if (expression.includes('const initialExpandFastPathCount = clickStats.clickedCount')) {
+          timedOut = true;
+          throw timeout;
+        }
+        if (expression.includes('const snippets = []')) {
+          checks += 1;
+          return { result: { value: JSON.stringify({ bodyText: timedOut ? lateText : '' }) } };
+        }
+        return { result: { value: expression === 'location.href' ? url : true } };
+      }
+    };
+    t.mock.method(session, 'connectEdgeDebugger', async () => ({ connection }));
+    t.mock.method(session, 'acquireEdgeTarget', async () => ({ sessionId: 'fixture' }));
+    t.mock.method(session, 'cleanupEdgeTargetSession', async () => {});
+    delete require.cache[modulePath];
+    const { captureRoomCandidatesWithEdge } = require(modulePath);
+    for (const [text, kind] of [
+      ['登录看低价', 'login_required'],
+      ['请完成安全验证', 'risk_control'],
+      ['正在加载房型', null]
+    ]) {
+      lateText = text;
+      timedOut = false;
+      checks = navigations = 0;
+      const accessController = new CtripAccessController();
+      const attempt = captureRoomCandidatesWithEdge(
+        url,
+        {},
+        { debuggerUrl: 'ws://fixture' },
+        { accessController }
+      );
+      if (kind) await assert.rejects(attempt, (error) => error.accessIssue?.kind === kind);
+      else assert.equal((await attempt).error, timeout.message);
+      assert.equal(checks, 2);
+      assert.equal(navigations, 1);
     }
   }
 );

@@ -2,11 +2,12 @@ const { differenceInDays } = require('../utils');
 const {
   doesRoomTypeStrictlyMatch,
   isAllowedOccupancy,
-  normalizeRoomCandidate
+  normalizeRoomCandidate,
+  threePersonPlanStatus
 } = require('./room-logic');
 const {
   extractPriceEvidence,
-  extractStructuredRecordOccupancy,
+  readRoomOccupancy,
   isFoldedRoomRecord,
   isFullRoomSaleRecord,
   isMappedPriceLocked,
@@ -31,18 +32,62 @@ function describeMissingRate(title, physical, sale, sub, template, matchingOptio
     title,
     text: JSON.stringify({ physicalRoom: physical }),
     raw: physical.bedInfo?.title || '',
-    occupancy:
-      extractStructuredRecordOccupancy(sale) ??
-      extractStructuredRecordOccupancy(sub) ??
-      extractStructuredRecordOccupancy(physical)
+    ...readRoomOccupancy(sale, sub, physical, title, '')
   });
   const desiredOccupancy = Number(template.room_count || template.roomCount || template.occupancy);
+  if (desiredOccupancy === 3) {
+    const possibleType =
+      room.three_person_bedding === 'unknown' || doesRoomTypeStrictlyMatch(room, template);
+    return {
+      title,
+      target: possibleType && threePersonPlanStatus(room, matchingOptions) !== 'excluded'
+    };
+  }
   const target =
     (!room.standard_title || doesRoomTypeStrictlyMatch(room, template)) &&
     (!desiredOccupancy ||
       !room.occupancy ||
+      room.occupancy_source === 'inferred' ||
       isAllowedOccupancy(room, desiredOccupancy, matchingOptions));
   return { title, target };
+}
+
+// A sale dictionary can also contain entries for physical rooms outside both lists.
+// Keep the indexed scope separate from inventory completeness. The browser still
+// has to account for every ordinary room and offer on the current page.
+function normalIndexForExtraRooms(data, allKeys, normalKeys, plans) {
+  if (!normalKeys.size || data.roomCount !== normalKeys.size) return null;
+  const normalRooms = new Map();
+  const indexedPhysical = new Set();
+  const groups = [...data.roomList, ...(data.compensatedRooms?.roomList || [])];
+  const indexedRateCount = groups.reduce((total, group) => total + group.subRoomList.length, 0);
+  if (indexedRateCount !== allKeys.size) return null;
+  for (const group of groups) {
+    const physical = data.physicRoomMap[group.key];
+    indexedPhysical.add(String(group.key));
+    indexedPhysical.add(String(physical.id ?? physical.physicalRoomId ?? group.key));
+  }
+  for (const group of data.roomList) {
+    const physical = data.physicRoomMap[group.key];
+    const name = physical.name || physical.roomName;
+    if (!name || normalRooms.has(name)) return null;
+    if (group.subRoomList.some((sub) => plans.get(roomMappingKey(group.key, sub.skey))))
+      return null;
+    normalRooms.set(name, group.subRoomList.length);
+  }
+  for (const [key, sale] of Object.entries(data.saleRoomMap)) {
+    if (allKeys.has(key)) continue;
+    const id = sale?.physicalRoomId ?? sale?.physicRoomId ?? sale?.roomId;
+    const physical = data.physicRoomMap[id];
+    if (
+      id == null ||
+      !physical ||
+      indexedPhysical.has(String(id)) ||
+      indexedPhysical.has(String(physical.id ?? physical.physicalRoomId ?? id))
+    )
+      return null;
+  }
+  return normalRooms;
 }
 
 // Keep reference keys local to the current document. Only card names leave this module.
@@ -123,23 +168,40 @@ function inspectRoomPayload(payload, template = {}, matchingOptions = {}) {
     mapped &&
     allKeys.size === Object.keys(saleMap).length &&
     (emptySoldOut || counted);
+  const indexedNormalRooms =
+    Number(template.room_count || template.roomCount || template.occupancy) === 3 &&
+    !blocked &&
+    mapped &&
+    [data.hasMore, data.hasNext].every((flag) => flag == null || flag === false) &&
+    (data.compensatedRooms?.roomList == null || Array.isArray(data.compensatedRooms.roomList)) &&
+    allKeys.size < Object.keys(saleMap).length
+      ? normalIndexForExtraRooms(data, allKeys, normalKeys, plans)
+      : null;
   const normalRoomCount = inventoryComplete
     ? new Set(data.roomList.map((group) => String(group.key))).size
     : null;
-  return { inventoryComplete, normalRoomCount, soldOut: inventoryComplete && emptySoldOut, plans };
+  return {
+    inventoryComplete,
+    normalRoomCount,
+    indexedNormalRooms,
+    soldOut: inventoryComplete && emptySoldOut,
+    plans
+  };
 }
 
 function summarizeRoomCoverage(observations) {
   const missing = new Map();
   let inventoryComplete = false;
   let normalRoomCount = null;
+  let indexedNormalRooms = null;
   let soldOut = false;
   for (const observation of observations) {
-    if (!observation) continue;
+    indexedNormalRooms = observation?.indexedNormalRooms ?? null;
     // A later page or incomplete inventory supersedes an earlier completion claim.
-    inventoryComplete = observation.inventoryComplete;
-    normalRoomCount = observation.normalRoomCount ?? null;
-    soldOut = observation.soldOut === true;
+    inventoryComplete = observation?.inventoryComplete === true;
+    normalRoomCount = observation?.normalRoomCount ?? null;
+    soldOut = observation?.soldOut === true;
+    if (!observation) continue;
     if (soldOut) missing.clear();
     for (const [key, gap] of observation.plans) {
       if (gap) missing.set(key, gap);
@@ -149,10 +211,12 @@ function summarizeRoomCoverage(observations) {
   const targetGaps = [...missing.values()].filter((gap) => gap.target);
   return {
     soldOut,
+    inventoryComplete,
     normalRoomCount,
+    indexedNormalRooms: !missing.size ? indexedNormalRooms : null,
     captureComplete: inventoryComplete && !missing.size,
     targetComplete: inventoryComplete && !targetGaps.length,
-    incompleteRoomNames: [...new Set(targetGaps.map((gap) => gap.title).filter(Boolean))]
+    incompleteRoomNames: [...new Set(targetGaps.map((gap) => gap.title))]
   };
 }
 

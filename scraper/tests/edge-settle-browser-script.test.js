@@ -614,6 +614,48 @@ test('unrelated scroll containers are not used as fallback', () => {
   });
 });
 
+test('first expansion waits for a room offer even when the page shell has stopped changing', async () => {
+  const vm = require('node:vm');
+  for (const appearsAt of [0, 2100, Infinity]) {
+    let elapsed = 0;
+    const row = createElement({
+      text: '精品双床房 ¥358',
+      attributes: { 'data-saleroom-key': '1' }
+    });
+    const browser = createFakeBrowser([]);
+    const root = addMainRoomRoot(browser, []);
+    root.querySelectorAll = (selector) =>
+      elapsed >= appearsAt && selector === '[data-saleroom-key]' ? [row] : [];
+    Object.defineProperty(root, 'innerText', {
+      get: () => (elapsed >= appearsAt ? row.innerText : '选择房间')
+    });
+    const query = browser.document.querySelectorAll.bind(browser.document);
+    browser.document.querySelectorAll = (selector) =>
+      selector.includes('mainRoomList') && elapsed < Math.min(1000, appearsAt)
+        ? []
+        : query(selector);
+    const expression = buildSessionSettleStepExpression(
+      'await waitForDomIdle(180, 3500, { requireRoomContent: true });'
+    );
+    const result = vm.runInNewContext(expression, {
+      document: browser.document,
+      window: browser.window,
+      Date: { now: () => elapsed },
+      setTimeout: (callback, delay) => {
+        elapsed += delay;
+        queueMicrotask(callback);
+      }
+    });
+    if (Number.isFinite(appearsAt)) {
+      await result;
+      assert.ok(elapsed >= appearsAt + 180 && elapsed <= appearsAt + 230, String(elapsed));
+    } else {
+      await assert.rejects(result, /Room settle timeout/);
+      assert.equal(elapsed, 3500);
+    }
+  }
+});
+
 test('state wait observes loading completion and delayed room content', async () => {
   const room = createElement({ className: 'room', text: '房型加载中' });
   const browser = createFakeBrowser([room]);

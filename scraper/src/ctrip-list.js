@@ -7,8 +7,7 @@ const {
 } = require('./ctrip-url');
 const {
   buildCtripListUrl,
-  hasCtripUrlFilterSettings,
-  normalizeCtripUrlFilterSettings,
+  pickCtripUrlFilterSettings,
   parseCtripListUrl
 } = require('./ctrip-url-filters');
 const { collectListPageCandidates } = require('./scraper/list-page-collector');
@@ -161,40 +160,6 @@ function buildDetailInput(url, template = {}, source = 'detail-input', listCandi
     source,
     listCandidate
   };
-}
-
-function pickCtripUrlFilterSettings(rawInput = {}) {
-  const nested =
-    rawInput.listUrlFilters ||
-    rawInput.ctripUrlFilters ||
-    rawInput.ctripListFilters ||
-    rawInput.urlFilters ||
-    null;
-  if (nested && typeof nested === 'object' && hasCtripUrlFilterSettings(nested)) {
-    return normalizeCtripUrlFilterSettings(nested);
-  }
-
-  const topLevel = {};
-  [
-    'priceMin',
-    'priceMax',
-    'starLevels',
-    'sortMode',
-    'freeCancel',
-    'reviewCountMin',
-    'ctripScoreMin',
-    'accommodationTypeMode',
-    'accommodationTypes',
-    'roomTypes',
-    'roomFeatures',
-    'featureThemes'
-  ].forEach((key) => {
-    if (Object.prototype.hasOwnProperty.call(rawInput, key)) {
-      topLevel[key] = rawInput[key];
-    }
-  });
-
-  return hasCtripUrlFilterSettings(topLevel) ? normalizeCtripUrlFilterSettings(topLevel) : null;
 }
 
 async function expandCtripHotelInputs(rawInput = {}, template = {}, rawFilters = {}, options = {}) {

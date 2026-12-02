@@ -240,9 +240,13 @@ function isCanonicalRoomTitle(title) {
 }
 
 function inferOccupancyFromBedSummary(title, snippet) {
-  const normalizedText = normalizeText(`${title || ''} ${snippet || ''}`);
-  const { singleBedCount, doubleBedCount, queenBedCount, bunkBedCount } =
-    getBedTypeCounts(normalizedText);
+  const layouts = normalizeText(snippet || title).split(/或者?|[／/]/);
+  const occupancies = layouts.map(inferLayoutOccupancy);
+  return occupancies.every((count) => count === occupancies[0]) ? occupancies[0] : null;
+}
+
+function inferLayoutOccupancy(bedText) {
+  const { singleBedCount, doubleBedCount, queenBedCount, bunkBedCount } = getBedTypeCounts(bedText);
   const doubleLikeCount = doubleBedCount + queenBedCount;
 
   if (singleBedCount >= 3 && doubleLikeCount === 0 && bunkBedCount === 0) {
@@ -296,6 +300,7 @@ function extractStaticRoomCandidatesFromHtml(html) {
       title,
       text: title,
       occupancy: inferOccupancy(title, title),
+      occupancy_source: 'inferred',
       prices: [],
       price: null,
       area: '',
@@ -337,6 +342,8 @@ function findRoomBlocksFromText(text) {
           inferOccupancyFromBedSummary(current[1], snippet),
           inferOccupancy(current[1], snippet)
         ),
+        // A flat room snippet can contain several sale rows. Their guest limits are unbound.
+        occupancy_source: 'inferred',
         prices,
         price: prices.length > 0 ? prices[0] : null,
         area: pickFirst(
@@ -389,6 +396,7 @@ function findRoomBlocksFromStructuredText(text) {
         title: normalizeText(current[1]),
         text: snippet,
         occupancy,
+        occupancy_source: 'inferred',
         prices,
         price: prices.length > 0 ? prices[0] : null,
         area,

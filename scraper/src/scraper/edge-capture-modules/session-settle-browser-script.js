@@ -58,7 +58,34 @@ function createSessionSettleBrowserHelpers(
     window.__ctripPendingExpansion = null;
     window.__ctripSettleRoomSectionBounds = null;
   };
-  const waitForDomIdle = async (idleMs = 220, timeoutMs = 1000) => {
+  const hasInitialRoomContent = (candidates) => {
+    const root = getMainRoomRoot();
+    if (root) {
+      const text = (root.innerText || '').trim();
+      return Boolean(
+        text &&
+        (/[¥￥]\s*\d|展示额外|展示其余|更多房型价格|登录看低价|售[完罄]|满房|无可订房型|不可预[订定]/.test(
+          text
+        ) ||
+          Array.from(root.querySelectorAll('[data-saleroom-key]')).some(
+            (row) => isVisibleRect(row.getBoundingClientRect()) && (row.innerText || '').trim()
+          ))
+      );
+    }
+    return candidates.some((element) => {
+      const text = element.innerText || '';
+      return (
+        isVisibleRect(element.getBoundingClientRect()) &&
+        /大床房|双床房|家庭房|亲子房|三人间|套房|标准间/.test(text) &&
+        /[¥￥]\s*\d/.test(text)
+      );
+    });
+  };
+  const waitForDomIdle = async (
+    idleMs = 220,
+    timeoutMs = 1000,
+    { requireRoomContent = false } = {}
+  ) => {
     const started = Date.now();
     let stableSince = started;
     let previous = null;
@@ -91,9 +118,10 @@ function createSessionSettleBrowserHelpers(
             .join('|')
         : readBodyText();
       const now = Date.now();
+      const ready = !requireRoomContent || hasInitialRoomContent(candidates);
       if (signature !== previous || loading) stableSince = now;
-      previous = signature;
-      if (!loading && now - stableSince >= idleMs) {
+      previous = ready ? signature : null;
+      if (ready && !loading && now - stableSince >= idleMs) {
         verifyPendingExpansion();
         return;
       }

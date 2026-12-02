@@ -36,6 +36,7 @@ const {
 const {
   createNoopPerf,
   extractEdgeDomRoomCandidates,
+  hasVerifiedTargetQuotes,
   getEdgeDomExtractTimeoutMs
 } = require('./edge-dom-extract');
 const { runEdgeTargetCapture } = require('./edge-target-capture');
@@ -393,6 +394,10 @@ async function captureRoomCandidatesWithEdge(url, template, edgeSessionOptions =
     );
     networkTracker.assertCurrentFrame(frameTree?.frame);
     const html = snapshot.html;
+    const captureComplete =
+      Boolean(edgeParseStats?.targetComplete) &&
+      (!edgeParseStats.targetOnlyCoverage ||
+        hasVerifiedTargetQuotes(mergedBlocks, template, options.matchingOptions));
     const bookingUnavailable =
       !selectedRoom &&
       !edgeParseStats?.observedNormalOffers &&
@@ -403,7 +408,7 @@ async function captureRoomCandidatesWithEdge(url, template, edgeSessionOptions =
     if (!selectedRoom) {
       return {
         html,
-        captureComplete: Boolean(edgeParseStats?.targetComplete),
+        captureComplete,
         rawCaptureComplete: Boolean(edgeParseStats?.captureComplete),
         observedNormalOffers: Boolean(edgeParseStats?.observedNormalOffers),
         roomBlocks: mergedBlocks,
@@ -424,7 +429,7 @@ async function captureRoomCandidatesWithEdge(url, template, edgeSessionOptions =
 
     return {
       html,
-      captureComplete: Boolean(edgeParseStats?.targetComplete),
+      captureComplete,
       rawCaptureComplete: Boolean(edgeParseStats?.captureComplete),
       observedNormalOffers: Boolean(edgeParseStats?.observedNormalOffers),
       roomBlocks: mergedBlocks,
